@@ -113,6 +113,8 @@ def write_aligned_intensity_frames(
                 borderMode=cv2.BORDER_REFLECT,
                 borderValue=0.0,
             )
+        # Mild low-pass filtering reduces frame-to-frame sensor noise in evaluator intensity exports.
+        aligned = cv2.GaussianBlur(aligned, (0, 0), 0.6)
         write_intensity_png(aligned, output_dir / path.name)
         written += 1
         if verbose and written % 20 == 0:
