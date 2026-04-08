@@ -19,6 +19,7 @@ class FrameMetrics:
     sharpness: float
     dx: float = 0.0
     dy: float = 0.0
+    theta_deg: float = 0.0
     ecc: float = 0.0
     align_error: float = 0.0
     weight: float = 0.0
@@ -40,15 +41,42 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-keep", type=int, default=16)
     p.add_argument("--reject-mad", type=float, default=3.0)
     p.add_argument("--max-shift", type=float, default=40.0)
+    p.add_argument("--max-rotation-deg", type=float, default=3.0)
     p.add_argument("--clip-sigma", type=float, default=2.5)
     p.add_argument("--no-crop", action="store_true")
     p.add_argument("--debug-csv", type=Path, default=None)
+    p.add_argument(
+        "--poi",
+        action="append",
+        default=[],
+        metavar="X,Y",
+        help="Point of interest on first frame (repeat flag for multiple points). Example: --poi 960,540",
+    )
+    p.add_argument(
+        "--select-poi",
+        action="store_true",
+        help="Open first frame, select POIs, print coordinates, and exit.",
+    )
+    p.add_argument(
+        "--poi-count",
+        type=int,
+        default=None,
+        help="Optional target number of POIs to select in GUI mode.",
+    )
     p.add_argument("--verbose", action="store_true")
     return p.parse_args()
 
 
 def stamp_path(path: Path, stamp: str, output_dir: Path) -> Path:
     return output_dir / f"{path.stem}_{stamp}{path.suffix}"
+
+
+def write_intensity_png(gray_float: np.ndarray, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    gray_u8 = np.clip(gray_float * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    ok = cv2.imwrite(str(out_path), gray_u8)
+    if not ok:
+        raise RuntimeError(f"Failed to write intensity PNG: {out_path}")
 
 
 def read_color(path: Path) -> np.ndarray:
@@ -61,6 +89,150 @@ def read_color(path: Path) -> np.ndarray:
 def to_gray_float(img_bgr_u8: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(img_bgr_u8, cv2.COLOR_BGR2GRAY)
     return gray.astype(np.float32) / 255.0
+
+
+def parse_poi_list(poi_tokens: list[str], width: int, height: int) -> np.ndarray:
+    points: list[list[float]] = []
+    for token in poi_tokens:
+        parts = token.split(",")
+        if len(parts) != 2:
+            raise RuntimeError(f"Invalid --poi value '{token}'. Expected X,Y.")
+        try:
+            x = float(parts[0].strip())
+            y = float(parts[1].strip())
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid --poi value '{token}'. X and Y must be numeric.") from exc
+        if x < 0.0 or y < 0.0 or x >= float(width) or y >= float(height):
+            raise RuntimeError(f"--poi value '{token}' is outside frame bounds 0..{width-1}, 0..{height-1}.")
+        points.append([x, y])
+    if not points:
+        return np.zeros((0, 1, 2), dtype=np.float32)
+    return np.array(points, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def select_poi_interactive(first_frame: np.ndarray, target_count: int | None = None) -> np.ndarray:
+    window = "Select POIs (left-click add, backspace undo, enter finish, q/esc cancel)"
+    points: list[list[float]] = []
+    frame_h, frame_w = first_frame.shape[:2]
+    done = False
+    cancelled = False
+
+    def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
+        nonlocal done
+        if event == cv2.EVENT_LBUTTONDOWN:
+            if 0 <= x < frame_w and 0 <= y < frame_h:
+                points.append([float(x), float(y)])
+                if target_count is not None and len(points) >= target_count:
+                    done = True
+
+    try:
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
+        cv2.setMouseCallback(window, on_mouse)
+        while not done:
+            canvas = first_frame.copy()
+            for i, pt in enumerate(points, start=1):
+                x = int(round(pt[0]))
+                y = int(round(pt[1]))
+                cv2.circle(canvas, (x, y), 4, (0, 255, 0), thickness=-1, lineType=cv2.LINE_AA)
+                cv2.putText(
+                    canvas,
+                    str(i),
+                    (x + 6, y - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (0, 255, 0),
+                    1,
+                    cv2.LINE_AA,
+                )
+            cv2.imshow(window, canvas)
+            key = cv2.waitKey(20) & 0xFF
+            if key in (13, 10, 32):  # Enter / Space
+                break
+            if key in (8, 127):  # Backspace / Delete
+                if points:
+                    points.pop()
+            if key in (27, ord("q")):  # ESC / q
+                cancelled = True
+                break
+    except cv2.error as exc:
+        raise RuntimeError("Unable to open GUI for POI selection. Use --poi X,Y in headless environments.") from exc
+    finally:
+        cv2.destroyAllWindows()
+
+    if cancelled:
+        return np.zeros((0, 1, 2), dtype=np.float32)
+    if not points:
+        return np.zeros((0, 1, 2), dtype=np.float32)
+    return np.array(points, dtype=np.float32).reshape(-1, 1, 2)
+
+
+def draw_poi_circles(img_bgr: np.ndarray, points: np.ndarray, alive: np.ndarray) -> np.ndarray:
+    out = img_bgr.copy()
+    for i, pt in enumerate(points.reshape(-1, 2)):
+        x = int(round(float(pt[0])))
+        y = int(round(float(pt[1])))
+        color = (0, 255, 0) if bool(alive[i]) else (0, 0, 255)
+        cv2.circle(out, (x, y), 4, color, thickness=-1, lineType=cv2.LINE_AA)
+    return out
+
+
+def track_and_annotate_poi(paths: list[Path], initial_points: np.ndarray, output_dir: Path, verbose: bool) -> None:
+    if not paths or initial_points.size == 0:
+        return
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    prev_color = read_color(paths[0])
+    prev_gray_u8 = cv2.cvtColor(prev_color, cv2.COLOR_BGR2GRAY)
+    points = initial_points.copy()
+    alive = np.ones((points.shape[0],), dtype=bool)
+
+    first_annotated = draw_poi_circles(prev_color, points, alive)
+    if not cv2.imwrite(str(output_dir / paths[0].name), first_annotated):
+        raise RuntimeError(f"Failed to write POI annotated frame: {output_dir / paths[0].name}")
+
+    lk_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+    for i, path in enumerate(paths[1:], start=2):
+        color = read_color(path)
+        gray_u8 = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+
+        next_points, status, _ = cv2.calcOpticalFlowPyrLK(
+            prev_gray_u8,
+            gray_u8,
+            points,
+            None,
+            winSize=(21, 21),
+            maxLevel=3,
+            criteria=lk_criteria,
+        )
+        if next_points is None or status is None:
+            alive[:] = False
+        else:
+            back_points, back_status, _ = cv2.calcOpticalFlowPyrLK(
+                gray_u8,
+                prev_gray_u8,
+                next_points,
+                None,
+                winSize=(21, 21),
+                maxLevel=3,
+                criteria=lk_criteria,
+            )
+            if back_points is None or back_status is None:
+                alive[:] = False
+            else:
+                fwd_ok = status.reshape(-1).astype(bool)
+                bwd_ok = back_status.reshape(-1).astype(bool)
+                fb_err = np.linalg.norm(points.reshape(-1, 2) - back_points.reshape(-1, 2), axis=1)
+                tracked_ok = fwd_ok & bwd_ok & (fb_err <= 1.5)
+                points[tracked_ok] = next_points[tracked_ok]
+                alive &= tracked_ok
+
+        annotated = draw_poi_circles(color, points, alive)
+        out_path = output_dir / path.name
+        if not cv2.imwrite(str(out_path), annotated):
+            raise RuntimeError(f"Failed to write POI annotated frame: {out_path}")
+        prev_gray_u8 = gray_u8
+        if verbose and (i % 20 == 0 or i == len(paths)):
+            print(f"[poi] annotated {i}/{len(paths)} frames")
 
 
 def center_roi(gray: np.ndarray, frac: float = 0.82) -> np.ndarray:
@@ -99,7 +271,20 @@ def warp_translation(
     return cv2.warpAffine(img, m, (w, h), flags=flags, borderMode=border_mode, borderValue=border_value)
 
 
-def estimate_translation(ref_gray: np.ndarray, cur_gray: np.ndarray, max_shift: float) -> tuple[float, float, float]:
+def warp_euclidean(
+    img: np.ndarray, theta_deg: float, dx: float, dy: float, flags: int, border_mode: int, border_value: float = 0.0
+) -> np.ndarray:
+    h, w = img.shape[:2]
+    t = math.radians(theta_deg)
+    c = math.cos(t)
+    s = math.sin(t)
+    m = np.array([[c, -s, dx], [s, c, dy]], dtype=np.float32)
+    return cv2.warpAffine(img, m, (w, h), flags=flags, borderMode=border_mode, borderValue=border_value)
+
+
+def estimate_transform(
+    ref_gray: np.ndarray, cur_gray: np.ndarray, max_shift: float, max_rotation_deg: float
+) -> tuple[float, float, float, float]:
     ref_p = preprocess_for_alignment(ref_gray)
     cur_p = preprocess_for_alignment(cur_gray)
     window = build_hann(ref_p.shape)
@@ -110,22 +295,25 @@ def estimate_translation(ref_gray: np.ndarray, cur_gray: np.ndarray, max_shift: 
     ecc = 0.0
     try:
         ecc, warp = cv2.findTransformECC(
-            ref_p, cur_p, warp, cv2.MOTION_TRANSLATION, criteria, inputMask=None, gaussFiltSize=5
+            ref_p, cur_p, warp, cv2.MOTION_EUCLIDEAN, criteria, inputMask=None, gaussFiltSize=5
         )
     except cv2.error:
         pass
 
+    c = float(warp[0, 0])
+    s = float(warp[1, 0])
+    theta_deg = math.degrees(math.atan2(s, c))
     dx = float(warp[0, 2])
     dy = float(warp[1, 2])
-    if math.hypot(dx, dy) > max_shift:
+    if math.hypot(dx, dy) > max_shift or abs(theta_deg) > max_rotation_deg:
         # Leave it as-is so this frame is likely rejected later by residual error.
-        return dx, dy, ecc
-    return dx, dy, ecc
+        return dx, dy, theta_deg, ecc
+    return dx, dy, theta_deg, ecc
 
 
-def alignment_error(ref_gray: np.ndarray, cur_gray: np.ndarray, dx: float, dy: float) -> float:
-    aligned = warp_translation(
-        cur_gray, dx, dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_REFLECT
+def alignment_error(ref_gray: np.ndarray, cur_gray: np.ndarray, dx: float, dy: float, theta_deg: float) -> float:
+    aligned = warp_euclidean(
+        cur_gray, theta_deg, dx, dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_REFLECT
     ).astype(np.float32)
     r_roi = center_roi(ref_gray, frac=0.8)
     a_roi = center_roi(aligned, frac=0.8)
@@ -156,10 +344,10 @@ def iter_keep(paths: Iterable[FrameMetrics]) -> list[FrameMetrics]:
     return [x for x in paths if x.kept]
 
 
-def compute_valid_mask(h: int, w: int, dx: float, dy: float) -> np.ndarray:
+def compute_valid_mask(h: int, w: int, dx: float, dy: float, theta_deg: float) -> np.ndarray:
     ones = np.ones((h, w), dtype=np.float32)
-    valid = warp_translation(
-        ones, dx, dy, flags=cv2.INTER_NEAREST, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
+    valid = warp_euclidean(
+        ones, theta_deg, dx, dy, flags=cv2.INTER_NEAREST, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
     )
     return valid[..., None]
 
@@ -177,10 +365,10 @@ def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, cro
 
     for i, fm in enumerate(kept, start=1):
         src = read_color(fm.path).astype(np.float32) / 255.0
-        warped = warp_translation(
-            src, fm.dx, fm.dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
+        warped = warp_euclidean(
+            src, fm.theta_deg, fm.dx, fm.dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
         )
-        valid = compute_valid_mask(h, w, fm.dx, fm.dy)
+        valid = compute_valid_mask(h, w, fm.dx, fm.dy, fm.theta_deg)
         w_img = valid * float(fm.weight)
         wf = warped.astype(np.float64)
         ww = w_img.astype(np.float64)
@@ -199,10 +387,10 @@ def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, cro
     clip_w = np.zeros_like(sum_w)
     for i, fm in enumerate(kept, start=1):
         src = read_color(fm.path).astype(np.float32) / 255.0
-        warped = warp_translation(
-            src, fm.dx, fm.dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
+        warped = warp_euclidean(
+            src, fm.theta_deg, fm.dx, fm.dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
         ).astype(np.float64)
-        valid = compute_valid_mask(h, w, fm.dx, fm.dy).astype(np.float64)
+        valid = compute_valid_mask(h, w, fm.dx, fm.dy, fm.theta_deg).astype(np.float64)
         ww = valid * float(fm.weight)
         z_ok = np.abs(warped - mean) <= (clip_sigma * std)
         ww_clipped = np.where(z_ok, ww, 0.0)
@@ -235,7 +423,7 @@ def write_debug_csv(items: list[FrameMetrics], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["path", "sharpness", "dx", "dy", "ecc", "align_error", "weight", "kept"])
+        w.writerow(["path", "sharpness", "dx", "dy", "theta_deg", "ecc", "align_error", "weight", "kept"])
         for it in items:
             w.writerow(
                 [
@@ -243,6 +431,7 @@ def write_debug_csv(items: list[FrameMetrics], path: Path) -> None:
                     f"{it.sharpness:.8f}",
                     f"{it.dx:.4f}",
                     f"{it.dy:.4f}",
+                    f"{it.theta_deg:.4f}",
                     f"{it.ecc:.6f}",
                     f"{it.align_error:.8f}",
                     f"{it.weight:.8f}",
@@ -259,6 +448,8 @@ def main() -> None:
     if args.debug_csv is None:
         args.debug_csv = Path("stack_debug.csv")
     args.debug_csv = stamp_path(args.debug_csv, timestamp, args.output_dir)
+    intensity_dir = args.output_dir / f"frame_intensity_{timestamp}"
+    intensity_dir.mkdir(parents=True, exist_ok=True)
 
     if not args.input_dir.exists():
         raise RuntimeError(f"Input dir not found: {args.input_dir}")
@@ -267,12 +458,43 @@ def main() -> None:
     if len(paths) < 2:
         raise RuntimeError(f"Need at least 2 images matching {args.pattern} in {args.input_dir}")
 
+    first = read_color(paths[0])
+    first_h, first_w = first.shape[:2]
+
+    if args.select_poi:
+        gui_points = select_poi_interactive(first, target_count=args.poi_count)
+        if gui_points.size == 0:
+            print("No POIs selected.")
+            return
+        print("Selected POIs:")
+        for pt in gui_points.reshape(-1, 2):
+            x = int(round(float(pt[0])))
+            y = int(round(float(pt[1])))
+            print(f"{x},{y}")
+        print("CLI form:")
+        poi_flags = " ".join(
+            [f"--poi {int(round(float(p[0])))},{int(round(float(p[1])))}" for p in gui_points.reshape(-1, 2)]
+        )
+        print(f"uv run stack.py {poi_flags}")
+        return
+
+    poi_output_dir = None
+    poi_points = parse_poi_list(args.poi, width=first_w, height=first_h) if args.poi else np.zeros((0, 1, 2), dtype=np.float32)
+    if poi_points.size > 0:
+        poi_output_dir = args.output_dir / f"poi_tracks_{timestamp}"
+        track_and_annotate_poi(paths, poi_points, poi_output_dir, verbose=args.verbose)
+
     if args.verbose:
         print(f"found {len(paths)} frames")
+        print(f"writing per-frame intensity PNGs to: {intensity_dir}")
+        if poi_output_dir is not None:
+            print(f"writing POI-tracking frames to: {poi_output_dir}")
 
     all_metrics: list[FrameMetrics] = []
     for p in paths:
-        gray = to_gray_float(read_color(p))
+        color = read_color(p)
+        gray = to_gray_float(color)
+        write_intensity_png(gray, intensity_dir / p.name)
         all_metrics.append(FrameMetrics(path=p, sharpness=sharpness_score(gray)))
 
     all_metrics.sort(key=lambda x: x.sharpness, reverse=True)
@@ -289,11 +511,11 @@ def main() -> None:
     for i, fm in enumerate(candidates, start=1):
         gray = to_gray_float(read_color(fm.path))
         if fm.path == ref.path:
-            fm.dx, fm.dy, fm.ecc, fm.align_error = 0.0, 0.0, 1.0, 0.0
+            fm.dx, fm.dy, fm.theta_deg, fm.ecc, fm.align_error = 0.0, 0.0, 0.0, 1.0, 0.0
         else:
-            dx, dy, ecc = estimate_translation(ref_gray, gray, args.max_shift)
-            err = alignment_error(ref_gray, gray, dx, dy)
-            fm.dx, fm.dy, fm.ecc, fm.align_error = dx, dy, ecc, err
+            dx, dy, theta_deg, ecc = estimate_transform(ref_gray, gray, args.max_shift, args.max_rotation_deg)
+            err = alignment_error(ref_gray, gray, dx, dy, theta_deg)
+            fm.dx, fm.dy, fm.theta_deg, fm.ecc, fm.align_error = dx, dy, theta_deg, ecc, err
         if args.verbose and (i % 20 == 0 or i == len(candidates)):
             print(f"aligned {i}/{len(candidates)} frames")
 
@@ -331,6 +553,9 @@ def main() -> None:
     if args.verbose:
         weights = [f.weight for f in candidates if f.kept]
         print(f"weight range among kept: min={min(weights):.4f}, max={max(weights):.4f}")
+        print(f"wrote intensity frames: {intensity_dir}")
+        if poi_output_dir is not None:
+            print(f"wrote POI-tracking frames: {poi_output_dir}")
     print(f"wrote: {args.output}")
 
 
