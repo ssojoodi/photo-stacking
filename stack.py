@@ -132,7 +132,7 @@ def write_aligned_intensity_frames(
         return 0
 
     # Symmetric temporal smoothing with quality-aware weights to reduce jitter while avoiding lag.
-    kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32)
+    kernel = np.array([1.0, 5.0, 8.0, 5.0, 1.0], dtype=np.float32)
     offsets = np.array([-2, -1, 0, 1, 2], dtype=np.int32)
 
     smoothed_frames: list[np.ndarray] = []
@@ -158,9 +158,9 @@ def write_aligned_intensity_frames(
         q = quality_scores[i]
         q_norm = min(1.0, max(0.0, q / 1.0))
         if prev_out is not None:
-            alpha = 0.35 + (0.35 * q_norm)
+            alpha = 0.32 + (0.30 * q_norm)
             aligned_out = (alpha * aligned_out) + ((1.0 - alpha) * prev_out)
-            delta = 0.010 + (0.020 * q_norm)
+            delta = 0.008 + (0.016 * q_norm)
             aligned_out = prev_out + np.clip(aligned_out - prev_out, -delta, delta)
         prev_out = aligned_out
         write_intensity_png(aligned_out, output_dir / path.name)
