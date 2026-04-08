@@ -347,14 +347,31 @@ def robust_low_threshold(values: np.ndarray, reject_mad: float) -> float:
     return med - reject_mad * sigma
 
 
-def normalize_weight(sharpness: float, align_error_val: float, sharp_ref: float, err_ref: float) -> float:
+def normalize_weight(
+    sharpness: float,
+    align_error_val: float,
+    ecc: float,
+    motion_norm: float,
+    sharp_ref: float,
+    err_ref: float,
+    ecc_ref: float,
+    motion_ref: float,
+) -> float:
     sharp_term = min(2.0, max(0.2, sharpness / (sharp_ref + 1e-9)))
     align_term = math.exp(-align_error_val / (err_ref + 1e-9))
-    return float(sharp_term * align_term)
+    ecc_term = min(1.4, max(0.35, ecc / (ecc_ref + 1e-9)))
+    motion_term = math.exp(-motion_norm / (motion_ref + 1e-9))
+    return float(sharp_term * align_term * ecc_term * motion_term)
 
 
 def iter_keep(paths: Iterable[FrameMetrics]) -> list[FrameMetrics]:
     return [x for x in paths if x.kept]
+
+
+def normalized_motion(dx: float, dy: float, theta_deg: float, max_shift: float, max_rotation_deg: float) -> float:
+    shift_term = math.hypot(dx, dy) / (max_shift + 1e-9)
+    rot_term = abs(theta_deg) / (max_rotation_deg + 1e-9)
+    return float(shift_term + rot_term)
 
 
 def compute_valid_mask(h: int, w: int, dx: float, dy: float, theta_deg: float) -> np.ndarray:
@@ -607,13 +624,30 @@ def main() -> None:
     if errs.size == 0:
         raise RuntimeError("No non-reference frames to evaluate.")
     threshold = robust_threshold(errs, reject_mad=args.reject_mad)
+    shift_vals = np.array([math.hypot(f.dx, f.dy) for f in candidates if f.path != ref.path], dtype=np.float64)
+    theta_abs_vals = np.array([abs(f.theta_deg) for f in candidates if f.path != ref.path], dtype=np.float64)
     ecc_vals = np.array([f.ecc for f in candidates if f.path != ref.path and f.ecc > 0.0], dtype=np.float64)
     ecc_floor = robust_low_threshold(ecc_vals, reject_mad=args.reject_mad) if ecc_vals.size > 0 else -1.0
+    if shift_vals.size > 0:
+        shift_threshold = min(args.max_shift, robust_threshold(shift_vals, reject_mad=args.reject_mad))
+    else:
+        shift_threshold = args.max_shift
+    if theta_abs_vals.size > 0:
+        theta_threshold = min(args.max_rotation_deg, robust_threshold(theta_abs_vals, reject_mad=args.reject_mad))
+    else:
+        theta_threshold = args.max_rotation_deg
     sorted_by_quality = sorted(candidates, key=lambda x: (x.align_error, -x.ecc))
 
     keep: list[FrameMetrics] = []
     for fm in candidates:
-        if fm.path == ref.path or (fm.align_error <= threshold and fm.ecc >= ecc_floor):
+        shift = math.hypot(fm.dx, fm.dy)
+        theta_abs = abs(fm.theta_deg)
+        if fm.path == ref.path or (
+            fm.align_error <= threshold
+            and fm.ecc >= ecc_floor
+            and shift <= shift_threshold
+            and theta_abs <= theta_threshold
+        ):
             keep.append(fm)
 
     if len(keep) < args.min_keep:
@@ -625,14 +659,39 @@ def main() -> None:
         err_ref = float(np.percentile(keep_non_ref_err, 60)) + 1e-6
     else:
         err_ref = threshold + 1e-6
+    keep_non_ref_ecc = [f.ecc for f in keep if f.path != ref.path and f.ecc > 0.0]
+    if keep_non_ref_ecc:
+        ecc_ref = float(np.percentile(keep_non_ref_ecc, 65)) + 1e-6
+    else:
+        ecc_ref = max(0.1, ecc_floor) + 1e-6
+    keep_non_ref_motion = [
+        normalized_motion(f.dx, f.dy, f.theta_deg, args.max_shift, args.max_rotation_deg)
+        for f in keep
+        if f.path != ref.path
+    ]
+    if keep_non_ref_motion:
+        motion_ref = float(np.percentile(keep_non_ref_motion, 60)) + 1e-6
+    else:
+        motion_ref = 1.0
     for fm in candidates:
         fm.kept = fm in keep
-        fm.weight = normalize_weight(fm.sharpness, fm.align_error, sharp_ref=sharp_ref, err_ref=err_ref)
+        fm.weight = normalize_weight(
+            fm.sharpness,
+            fm.align_error,
+            fm.ecc,
+            normalized_motion(fm.dx, fm.dy, fm.theta_deg, args.max_shift, args.max_rotation_deg),
+            sharp_ref=sharp_ref,
+            err_ref=err_ref,
+            ecc_ref=ecc_ref,
+            motion_ref=motion_ref,
+        )
 
     if args.verbose:
         print(f"kept {len(keep)}/{len(candidates)} frames")
         print(f"rejection threshold (align_error): {threshold:.8f}")
         print(f"rejection floor (ecc): {ecc_floor:.6f}")
+        print(f"rejection threshold (shift): {shift_threshold:.4f}")
+        print(f"rejection threshold (|theta|): {theta_threshold:.4f}")
 
     stack_frames(candidates, output=args.output, clip_sigma=args.clip_sigma, crop=not args.no_crop, verbose=args.verbose)
 
