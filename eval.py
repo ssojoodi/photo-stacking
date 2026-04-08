@@ -31,6 +31,12 @@ def parse_args() -> argparse.Namespace:
         default=24,
         help="Pixel margin around tracked POI bounding box used for diffing each frame pair.",
     )
+    p.add_argument(
+        "--precision",
+        type=int,
+        default=6,
+        help="Number of decimal places in output score.",
+    )
     return p.parse_args()
 
 
@@ -76,6 +82,8 @@ def bbox_mask_from_points(shape: tuple[int, int], points: np.ndarray, margin: in
 
 def main() -> None:
     args = parse_args()
+    if args.precision < 0:
+        raise RuntimeError("--precision must be >= 0.")
     paths = sorted(args.input_dir.glob(args.pattern))
     if len(paths) < 2:
         raise RuntimeError(f"Need at least 2 images matching {args.pattern} in {args.input_dir}")
@@ -156,14 +164,13 @@ def main() -> None:
         prev = cur
 
     if not maes:
-        print("0.000")
+        print(f"{0.0:.{args.precision}f}")
         return
 
     mean_mae = float(np.mean(maes))
     score = max(0.0, min(100.0, (1.0 - mean_mae) * 100.0))
-    print(f"{score:.3f}")
+    print(f"{score:.{args.precision}f}")
 
 
 if __name__ == "__main__":
     main()
-
