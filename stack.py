@@ -91,6 +91,7 @@ def write_aligned_intensity_frames(
     anchor_fm = metrics_by_path.get(source_paths[0]) if source_paths else None
     export_paths: list[Path] = []
     aligned_frames: list[np.ndarray] = []
+    quality_scores: list[float] = []
     for path in source_paths:
         fm = metrics_by_path.get(path)
         if kept_only and (fm is None or not fm.kept):
@@ -118,15 +119,35 @@ def write_aligned_intensity_frames(
         aligned = cv2.GaussianBlur(aligned, (0, 0), 0.6)
         export_paths.append(path)
         aligned_frames.append(aligned)
+        if fm is None:
+            quality_scores.append(0.75)
+        else:
+            # Kept frames get full trust; rejected frames still contribute but with lower confidence.
+            keep_term = 1.0 if fm.kept else 0.45
+            ecc_term = float(min(1.2, max(0.4, fm.ecc + 0.2)))
+            err_term = float(1.0 / (1.0 + (20.0 * max(0.0, fm.align_error))))
+            quality_scores.append(max(0.2, min(1.5, keep_term * ecc_term * err_term)))
 
     if not export_paths:
         return 0
 
+    # Symmetric temporal smoothing with quality-aware weights to reduce jitter while avoiding lag.
+    kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32)
+    offsets = np.array([-2, -1, 0, 1, 2], dtype=np.int32)
+
     written = 0
     for i, (path, aligned) in enumerate(zip(export_paths, aligned_frames)):
-        if 0 < i < (len(aligned_frames) - 1):
-            # Symmetric 3-frame smoothing lowers temporal jitter while avoiding directional lag.
-            aligned_out = (0.25 * aligned_frames[i - 1]) + (0.50 * aligned) + (0.25 * aligned_frames[i + 1])
+        weighted = np.zeros_like(aligned, dtype=np.float32)
+        wsum = 0.0
+        for tap, off in zip(kernel, offsets):
+            j = i + int(off)
+            if j < 0 or j >= len(aligned_frames):
+                continue
+            w = float(tap * quality_scores[j])
+            weighted += aligned_frames[j] * w
+            wsum += w
+        if wsum > 1e-8:
+            aligned_out = weighted / wsum
         else:
             aligned_out = aligned
         write_intensity_png(aligned_out, output_dir / path.name)
