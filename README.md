@@ -109,3 +109,19 @@ Pipeline steps:
 - Reject poor alignments by robust residual threshold.
 - Stack kept frames with weighted two-pass sigma clipping.
 - Optionally crop borders based on max estimated shift.
+
+### Movie generation (`make_movie.sh`)
+
+Default mode (`tracks`) builds a movie from per-run track frames:
+```
+./make_movie.sh
+```
+
+Stacked mode builds a movie directly from stacked outputs like
+`output_files/moon_stack_uv*.png`:
+```
+./make_movie.sh stacked
+```
+
+Environment overrides still work (for example `FPS`, `OUT_MP4`, `ROOT_DIR`,
+and in stacked mode `STACKED_GLOB`).
