@@ -430,6 +430,14 @@ def quality_rank_key(fm: FrameMetrics) -> tuple[float, float, float]:
     return (fm.align_error, -fm.ecc, -fm.sharpness)
 
 
+def quality_rank_multiplier(rank: int, total: int) -> float:
+    if total <= 1:
+        return 1.0
+    t = rank / float(total - 1)
+    # Smoothly favor top-ranked kept frames without brittle hard cuts.
+    return float(1.25 - 0.65 * t)
+
+
 def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, crop: bool, verbose: bool) -> None:
     kept = iter_keep(items)
     if len(kept) < 2:
@@ -694,6 +702,10 @@ def main() -> None:
             ecc_ref=ecc_ref,
             motion_ref=motion_ref,
         )
+
+    ranked_keep = sorted([f for f in candidates if f.kept], key=quality_rank_key)
+    for rank, fm in enumerate(ranked_keep):
+        fm.weight *= quality_rank_multiplier(rank, len(ranked_keep))
 
     if args.verbose:
         print(f"kept {len(keep)}/{len(candidates)} frames")
