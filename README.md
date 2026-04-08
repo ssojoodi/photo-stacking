@@ -67,6 +67,7 @@ Parameters used above:
 - `--min-keep 16`: Minimum number of frames kept after rejection (falls back to best-by-error if needed).
 - `--verbose`: Prints progress and internal diagnostics.
 - `--debug-csv stack_debug.csv`: Base filename for per-frame metrics CSV (timestamp is appended automatically).
+  When POIs are provided, CSV also includes `poi_N_x`, `poi_N_y`, `poi_N_ok` columns for each tracked point.
 
 Other useful options:
 - `--pattern frame_*.png`: Glob used to pick input frames from `--input-dir`.
@@ -86,6 +87,20 @@ uv run stack.py --poi 950,540 --poi 980,560 --verbose
 uv run stack.py --poi 888,517 --poi 1088,628 --poi 1043,486
 ```
 In GUI mode: left-click adds points, backspace removes last point, enter/space finishes, `q`/escape cancels.
+
+### Simple Eval (`eval.py`)
+
+`eval.py` uses your POIs to do incremental frame-to-frame alignment and accumulates intensity diffs into one score.
+
+Run:
+```
+uv run eval.py --input-dir output_files/frame_intensity_YYYYmmDD_HHMM --poi 888,517 --poi 1088,628 --poi 1043,486
+```
+
+Notes:
+- `--input-dir` should point to the intensity frame directory written by `stack.py`.
+- `--poi` coordinates are on the first frame of that directory (repeat flag for multiple points).
+- Output is one number in `[0,100]` (higher is better).
 
 Pipeline steps:
 - Rank frames by sharpness (Laplacian variance).

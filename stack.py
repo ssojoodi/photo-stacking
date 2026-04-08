@@ -176,15 +176,19 @@ def draw_poi_circles(img_bgr: np.ndarray, points: np.ndarray, alive: np.ndarray)
     return out
 
 
-def track_and_annotate_poi(paths: list[Path], initial_points: np.ndarray, output_dir: Path, verbose: bool) -> None:
+def track_and_annotate_poi(
+    paths: list[Path], initial_points: np.ndarray, output_dir: Path, verbose: bool
+) -> dict[Path, tuple[np.ndarray, np.ndarray]]:
     if not paths or initial_points.size == 0:
-        return
+        return {}
 
     output_dir.mkdir(parents=True, exist_ok=True)
     prev_color = read_color(paths[0])
     prev_gray_u8 = cv2.cvtColor(prev_color, cv2.COLOR_BGR2GRAY)
     points = initial_points.copy()
     alive = np.ones((points.shape[0],), dtype=bool)
+    tracked: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    tracked[paths[0]] = (points.reshape(-1, 2).copy(), alive.copy())
 
     first_annotated = draw_poi_circles(prev_color, points, alive)
     if not cv2.imwrite(str(output_dir / paths[0].name), first_annotated):
@@ -230,9 +234,11 @@ def track_and_annotate_poi(paths: list[Path], initial_points: np.ndarray, output
         out_path = output_dir / path.name
         if not cv2.imwrite(str(out_path), annotated):
             raise RuntimeError(f"Failed to write POI annotated frame: {out_path}")
+        tracked[path] = (points.reshape(-1, 2).copy(), alive.copy())
         prev_gray_u8 = gray_u8
         if verbose and (i % 20 == 0 or i == len(paths)):
             print(f"[poi] annotated {i}/{len(paths)} frames")
+    return tracked
 
 
 def center_roi(gray: np.ndarray, frac: float = 0.82) -> np.ndarray:
@@ -419,12 +425,36 @@ def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, cro
         raise RuntimeError(f"Failed to write output PNG: {output}")
 
 
-def write_debug_csv(items: list[FrameMetrics], path: Path) -> None:
+def write_debug_csv(
+    items: list[FrameMetrics], path: Path, poi_tracks: dict[Path, tuple[np.ndarray, np.ndarray]] | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    poi_count = 0
+    if poi_tracks:
+        first_key = next(iter(poi_tracks))
+        poi_count = int(poi_tracks[first_key][0].shape[0])
+
+    poi_headers: list[str] = []
+    for i in range(poi_count):
+        poi_headers.extend([f"poi_{i+1}_x", f"poi_{i+1}_y", f"poi_{i+1}_ok"])
+
     with path.open("w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["path", "sharpness", "dx", "dy", "theta_deg", "ecc", "align_error", "weight", "kept"])
+        w.writerow(
+            ["path", "sharpness", "dx", "dy", "theta_deg", "ecc", "align_error", "weight", "kept", *poi_headers]
+        )
         for it in items:
+            poi_values: list[str | int] = []
+            if poi_tracks and it.path in poi_tracks:
+                pts, alive = poi_tracks[it.path]
+                for j in range(poi_count):
+                    poi_values.extend(
+                        [f"{float(pts[j, 0]):.2f}", f"{float(pts[j, 1]):.2f}", int(bool(alive[j]))]
+                    )
+            else:
+                for _ in range(poi_count):
+                    poi_values.extend(["", "", ""])
+
             w.writerow(
                 [
                     str(it.path),
@@ -436,6 +466,7 @@ def write_debug_csv(items: list[FrameMetrics], path: Path) -> None:
                     f"{it.align_error:.8f}",
                     f"{it.weight:.8f}",
                     int(it.kept),
+                    *poi_values,
                 ]
             )
 
@@ -479,10 +510,11 @@ def main() -> None:
         return
 
     poi_output_dir = None
+    poi_tracks = None
     poi_points = parse_poi_list(args.poi, width=first_w, height=first_h) if args.poi else np.zeros((0, 1, 2), dtype=np.float32)
     if poi_points.size > 0:
         poi_output_dir = args.output_dir / f"poi_tracks_{timestamp}"
-        track_and_annotate_poi(paths, poi_points, poi_output_dir, verbose=args.verbose)
+        poi_tracks = track_and_annotate_poi(paths, poi_points, poi_output_dir, verbose=args.verbose)
 
     if args.verbose:
         print(f"found {len(paths)} frames")
@@ -546,7 +578,7 @@ def main() -> None:
     stack_frames(candidates, output=args.output, clip_sigma=args.clip_sigma, crop=not args.no_crop, verbose=args.verbose)
 
     if args.debug_csv:
-        write_debug_csv(candidates, args.debug_csv)
+        write_debug_csv(candidates, args.debug_csv, poi_tracks=poi_tracks)
         if args.verbose:
             print(f"wrote debug csv: {args.debug_csv}")
 
