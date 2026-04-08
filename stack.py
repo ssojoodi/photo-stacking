@@ -425,6 +425,11 @@ def choose_reference_frame(
     return best_ref
 
 
+def quality_rank_key(fm: FrameMetrics) -> tuple[float, float, float]:
+    # Lower alignment residual is best; higher ECC and sharpness break ties.
+    return (fm.align_error, -fm.ecc, -fm.sharpness)
+
+
 def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, crop: bool, verbose: bool) -> None:
     kept = iter_keep(items)
     if len(kept) < 2:
@@ -636,7 +641,7 @@ def main() -> None:
         theta_threshold = min(args.max_rotation_deg, robust_threshold(theta_abs_vals, reject_mad=args.reject_mad))
     else:
         theta_threshold = args.max_rotation_deg
-    sorted_by_quality = sorted(candidates, key=lambda x: (x.align_error, -x.ecc))
+    sorted_by_quality = sorted(candidates, key=quality_rank_key)
 
     keep: list[FrameMetrics] = []
     for fm in candidates:
@@ -652,6 +657,10 @@ def main() -> None:
 
     if len(keep) < args.min_keep:
         keep = sorted_by_quality[: max(args.min_keep, 2)]
+    else:
+        keep_cap = max(args.min_keep, int(round(0.6 * len(candidates))))
+        if len(keep) > keep_cap:
+            keep = sorted(keep, key=quality_rank_key)[:keep_cap]
 
     sharp_ref = float(np.percentile([f.sharpness for f in keep], 75))
     keep_non_ref_err = [f.align_error for f in keep if f.path != ref.path]
