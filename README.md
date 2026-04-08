@@ -51,8 +51,41 @@ uv add numpy opencv-python --python 3.12
 
 Run the stacker:
 ```
-uv run stack.py --input-dir frames_data --output moon_stack_uv.png --max-candidates 80 --min-keep 16 --verbose --debug-csv stack_debug.csv
+uv run stack.py --input-dir frames_data --output-dir output_files --output moon_stack_uv.png --max-candidates 80 --min-keep 16 --verbose --debug-csv stack_debug.csv
 ```
+This writes timestamped files into `output_files/`, for example
+`output_files/moon_stack_uv_20260407_2151.png` and
+`output_files/stack_debug_20260407_2151.csv`.
+It also writes one grayscale intensity PNG per source frame under
+`output_files/frame_intensity_YYYYmmDD_HHMM/`.
+
+Parameters used above:
+- `--input-dir frames_data`: Directory containing source frames.
+- `--output-dir output_files`: Base directory for all generated files.
+- `--output moon_stack_uv.png`: Base filename for stacked output PNG (timestamp is appended automatically).
+- `--max-candidates 80`: Number of sharpest frames considered for alignment/stacking.
+- `--min-keep 16`: Minimum number of frames kept after rejection (falls back to best-by-error if needed).
+- `--verbose`: Prints progress and internal diagnostics.
+- `--debug-csv stack_debug.csv`: Base filename for per-frame metrics CSV (timestamp is appended automatically).
+
+Other useful options:
+- `--pattern frame_*.png`: Glob used to pick input frames from `--input-dir`.
+- `--reject-mad 3.0`: Outlier rejection aggressiveness (larger keeps more frames).
+- `--max-shift 40.0`: Maximum translation shift allowed during alignment.
+- `--max-rotation-deg 3.0`: Maximum per-frame rotation allowed during alignment.
+- `--clip-sigma 2.5`: Sigma threshold used in pass-2 clipping.
+- `--no-crop`: Disable automatic border crop after stacking.
+- `--poi X,Y`: Add a point of interest on the first frame (repeat for multiple points).
+- `--select-poi`: Open a GUI to click POIs on the first frame, print coordinates, and exit.
+- `--poi-count N`: Optional target number of POIs in GUI mode (auto-finishes when reached).
+
+POI selection examples:
+```
+uv run stack.py --select-poi --poi-count 4 --verbose
+uv run stack.py --poi 950,540 --poi 980,560 --verbose
+uv run stack.py --poi 888,517 --poi 1088,628 --poi 1043,486
+```
+In GUI mode: left-click adds points, backspace removes last point, enter/space finishes, `q`/escape cancels.
 
 Pipeline steps:
 - Rank frames by sharpness (Laplacian variance).
