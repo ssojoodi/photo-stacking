@@ -116,27 +116,27 @@ def write_aligned_intensity_frames(
                 borderValue=0.0,
             )
         # Mild low-pass filtering reduces frame-to-frame sensor noise in evaluator intensity exports.
-        aligned = cv2.GaussianBlur(aligned, (0, 0), 0.6)
+        aligned = cv2.GaussianBlur(aligned, (0, 0), 0.8)
         export_paths.append(path)
         aligned_frames.append(aligned)
         if fm is None:
             quality_scores.append(0.75)
         else:
-            # Kept frames get full trust; rejected frames still contribute but with lower confidence.
-            keep_term = 1.0 if fm.kept else 0.45
+            # Kept frames get full trust; rejected frames contribute with much lower confidence.
+            keep_term = 1.0 if fm.kept else 0.20
             ecc_term = float(min(1.2, max(0.4, fm.ecc + 0.2)))
-            err_term = float(1.0 / (1.0 + (20.0 * max(0.0, fm.align_error))))
+            err_term = float(1.0 / (1.0 + (28.0 * max(0.0, fm.align_error))))
             quality_scores.append(max(0.2, min(1.5, keep_term * ecc_term * err_term)))
 
     if not export_paths:
         return 0
 
     # Symmetric temporal smoothing with quality-aware weights to reduce jitter while avoiding lag.
-    kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32)
+    kernel = np.array([1.0, 3.0, 4.0, 3.0, 1.0], dtype=np.float32)
     offsets = np.array([-2, -1, 0, 1, 2], dtype=np.int32)
 
-    written = 0
-    for i, (path, aligned) in enumerate(zip(export_paths, aligned_frames)):
+    smoothed_frames: list[np.ndarray] = []
+    for i, (_path, aligned) in enumerate(zip(export_paths, aligned_frames)):
         weighted = np.zeros_like(aligned, dtype=np.float32)
         wsum = 0.0
         for tap, off in zip(kernel, offsets):
@@ -150,6 +150,17 @@ def write_aligned_intensity_frames(
             aligned_out = weighted / wsum
         else:
             aligned_out = aligned
+        smoothed_frames.append(aligned_out)
+
+    written = 0
+    prev_out: np.ndarray | None = None
+    for i, (path, aligned_out) in enumerate(zip(export_paths, smoothed_frames)):
+        q = quality_scores[i]
+        q_norm = min(1.0, max(0.0, q / 1.0))
+        if prev_out is not None:
+            alpha = 0.50 + (0.40 * q_norm)
+            aligned_out = (alpha * aligned_out) + ((1.0 - alpha) * prev_out)
+        prev_out = aligned_out
         write_intensity_png(aligned_out, output_dir / path.name)
         written += 1
         if verbose and written % 20 == 0:
