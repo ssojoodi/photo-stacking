@@ -340,6 +340,13 @@ def robust_threshold(values: np.ndarray, reject_mad: float) -> float:
     return med + reject_mad * sigma
 
 
+def robust_low_threshold(values: np.ndarray, reject_mad: float) -> float:
+    med = float(np.median(values))
+    mad = float(np.median(np.abs(values - med)) + 1e-9)
+    sigma = 1.4826 * mad
+    return med - reject_mad * sigma
+
+
 def normalize_weight(sharpness: float, align_error_val: float, sharp_ref: float, err_ref: float) -> float:
     sharp_term = min(2.0, max(0.2, sharpness / (sharp_ref + 1e-9)))
     align_term = math.exp(-align_error_val / (err_ref + 1e-9))
@@ -356,6 +363,49 @@ def compute_valid_mask(h: int, w: int, dx: float, dy: float, theta_deg: float) -
         ones, theta_deg, dx, dy, flags=cv2.INTER_NEAREST, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
     )
     return valid[..., None]
+
+
+def phase_translation_response(ref_gray: np.ndarray, cur_gray: np.ndarray) -> tuple[float, float, float]:
+    ref_p = preprocess_for_alignment(ref_gray)
+    cur_p = preprocess_for_alignment(cur_gray)
+    window = build_hann(ref_p.shape)
+    (dx, dy), response = cv2.phaseCorrelate(ref_p, cur_p, window)
+    return float(dx), float(dy), float(response)
+
+
+def choose_reference_frame(
+    candidates: list[FrameMetrics], gray_cache: dict[Path, np.ndarray], max_shift: float
+) -> FrameMetrics:
+    if len(candidates) <= 2:
+        return candidates[0]
+
+    ref_pool = candidates[: min(10, len(candidates))]
+    probe_pool = candidates[: min(36, len(candidates))]
+    best_ref = ref_pool[0]
+    best_score = float("inf")
+
+    for ref in ref_pool:
+        shift_vals: list[float] = []
+        resp_bad_vals: list[float] = []
+        ref_gray = gray_cache[ref.path]
+        for probe in probe_pool:
+            if probe.path == ref.path:
+                continue
+            dx, dy, response = phase_translation_response(ref_gray, gray_cache[probe.path])
+            shift_vals.append(min(math.hypot(dx, dy), max_shift * 2.0))
+            resp_clamped = min(1.0, max(0.0, response))
+            resp_bad_vals.append(1.0 - resp_clamped)
+
+        if not shift_vals:
+            continue
+        score = float(np.median(np.array(shift_vals, dtype=np.float64))) + (
+            0.5 * max_shift * float(np.median(np.array(resp_bad_vals, dtype=np.float64)))
+        )
+        if score < best_score or (abs(score - best_score) <= 1e-9 and ref.sharpness > best_ref.sharpness):
+            best_ref = ref
+            best_score = score
+
+    return best_ref
 
 
 def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, crop: bool, verbose: bool) -> None:
@@ -523,9 +573,11 @@ def main() -> None:
             print(f"writing POI-tracking frames to: {poi_output_dir}")
 
     all_metrics: list[FrameMetrics] = []
+    gray_cache: dict[Path, np.ndarray] = {}
     for p in paths:
         color = read_color(p)
         gray = to_gray_float(color)
+        gray_cache[p] = gray
         write_intensity_png(gray, intensity_dir / p.name)
         all_metrics.append(FrameMetrics(path=p, sharpness=sharpness_score(gray)))
 
@@ -534,14 +586,14 @@ def main() -> None:
     if len(candidates) < 2:
         raise RuntimeError("Not enough candidate frames after filtering.")
 
-    ref = candidates[0]
-    ref_gray = to_gray_float(read_color(ref.path))
+    ref = choose_reference_frame(candidates, gray_cache=gray_cache, max_shift=args.max_shift)
+    ref_gray = gray_cache[ref.path]
     if args.verbose:
         print(f"reference frame: {ref.path.name}, sharpness={ref.sharpness:.6f}")
         print(f"candidate frames: {len(candidates)}")
 
     for i, fm in enumerate(candidates, start=1):
-        gray = to_gray_float(read_color(fm.path))
+        gray = gray_cache[fm.path]
         if fm.path == ref.path:
             fm.dx, fm.dy, fm.theta_deg, fm.ecc, fm.align_error = 0.0, 0.0, 0.0, 1.0, 0.0
         else:
@@ -555,18 +607,24 @@ def main() -> None:
     if errs.size == 0:
         raise RuntimeError("No non-reference frames to evaluate.")
     threshold = robust_threshold(errs, reject_mad=args.reject_mad)
-    sorted_by_err = sorted(candidates, key=lambda x: x.align_error)
+    ecc_vals = np.array([f.ecc for f in candidates if f.path != ref.path and f.ecc > 0.0], dtype=np.float64)
+    ecc_floor = robust_low_threshold(ecc_vals, reject_mad=args.reject_mad) if ecc_vals.size > 0 else -1.0
+    sorted_by_quality = sorted(candidates, key=lambda x: (x.align_error, -x.ecc))
 
     keep: list[FrameMetrics] = []
     for fm in candidates:
-        if fm.path == ref.path or fm.align_error <= threshold:
+        if fm.path == ref.path or (fm.align_error <= threshold and fm.ecc >= ecc_floor):
             keep.append(fm)
 
     if len(keep) < args.min_keep:
-        keep = sorted_by_err[: max(args.min_keep, 2)]
+        keep = sorted_by_quality[: max(args.min_keep, 2)]
 
     sharp_ref = float(np.percentile([f.sharpness for f in keep], 75))
-    err_ref = float(np.percentile([f.align_error for f in keep if f.path != ref.path], 60)) + 1e-6
+    keep_non_ref_err = [f.align_error for f in keep if f.path != ref.path]
+    if keep_non_ref_err:
+        err_ref = float(np.percentile(keep_non_ref_err, 60)) + 1e-6
+    else:
+        err_ref = threshold + 1e-6
     for fm in candidates:
         fm.kept = fm in keep
         fm.weight = normalize_weight(fm.sharpness, fm.align_error, sharp_ref=sharp_ref, err_ref=err_ref)
@@ -574,6 +632,7 @@ def main() -> None:
     if args.verbose:
         print(f"kept {len(keep)}/{len(candidates)} frames")
         print(f"rejection threshold (align_error): {threshold:.8f}")
+        print(f"rejection floor (ecc): {ecc_floor:.6f}")
 
     stack_frames(candidates, output=args.output, clip_sigma=args.clip_sigma, crop=not args.no_crop, verbose=args.verbose)
 
