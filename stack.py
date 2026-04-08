@@ -79,6 +79,47 @@ def write_intensity_png(gray_float: np.ndarray, out_path: Path) -> None:
         raise RuntimeError(f"Failed to write intensity PNG: {out_path}")
 
 
+def write_aligned_intensity_frames(
+    source_paths: list[Path],
+    gray_cache: dict[Path, np.ndarray],
+    metrics_by_path: dict[Path, FrameMetrics],
+    output_dir: Path,
+    kept_only: bool,
+    verbose: bool,
+) -> int:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    anchor_fm = metrics_by_path.get(source_paths[0]) if source_paths else None
+    for path in source_paths:
+        fm = metrics_by_path.get(path)
+        if kept_only and (fm is None or not fm.kept):
+            continue
+        gray = gray_cache[path]
+        if fm is None or anchor_fm is None:
+            aligned = gray
+        else:
+            m_cur = euclidean_matrix(fm.theta_deg, fm.dx, fm.dy)
+            m_anchor = euclidean_matrix(anchor_fm.theta_deg, anchor_fm.dx, anchor_fm.dy)
+            h_cur = np.eye(3, dtype=np.float32)
+            h_anchor = np.eye(3, dtype=np.float32)
+            h_cur[:2, :] = m_cur
+            h_anchor[:2, :] = m_anchor
+            m_rel = (np.linalg.inv(h_anchor) @ h_cur)[:2, :].astype(np.float32)
+            aligned = cv2.warpAffine(
+                gray,
+                m_rel,
+                (gray.shape[1], gray.shape[0]),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_REFLECT,
+                borderValue=0.0,
+            )
+        write_intensity_png(aligned, output_dir / path.name)
+        written += 1
+        if verbose and written % 20 == 0:
+            print(f"[intensity] wrote {written} frames")
+    return written
+
+
 def read_color(path: Path) -> np.ndarray:
     img = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if img is None:
@@ -281,11 +322,15 @@ def warp_euclidean(
     img: np.ndarray, theta_deg: float, dx: float, dy: float, flags: int, border_mode: int, border_value: float = 0.0
 ) -> np.ndarray:
     h, w = img.shape[:2]
+    m = euclidean_matrix(theta_deg, dx, dy)
+    return cv2.warpAffine(img, m, (w, h), flags=flags, borderMode=border_mode, borderValue=border_value)
+
+
+def euclidean_matrix(theta_deg: float, dx: float, dy: float) -> np.ndarray:
     t = math.radians(theta_deg)
     c = math.cos(t)
     s = math.sin(t)
-    m = np.array([[c, -s, dx], [s, c, dy]], dtype=np.float32)
-    return cv2.warpAffine(img, m, (w, h), flags=flags, borderMode=border_mode, borderValue=border_value)
+    return np.array([[c, -s, dx], [s, c, dy]], dtype=np.float32)
 
 
 def estimate_transform(
@@ -608,7 +653,6 @@ def main() -> None:
         color = read_color(p)
         gray = to_gray_float(color)
         gray_cache[p] = gray
-        write_intensity_png(gray, intensity_dir / p.name)
         all_metrics.append(FrameMetrics(path=p, sharpness=sharpness_score(gray)))
 
     all_metrics.sort(key=lambda x: x.sharpness, reverse=True)
@@ -707,12 +751,23 @@ def main() -> None:
     for rank, fm in enumerate(ranked_keep):
         fm.weight *= quality_rank_multiplier(rank, len(ranked_keep))
 
+    metrics_by_path = {f.path: f for f in candidates}
+    written_intensity = write_aligned_intensity_frames(
+        source_paths=paths,
+        gray_cache=gray_cache,
+        metrics_by_path=metrics_by_path,
+        output_dir=intensity_dir,
+        kept_only=False,
+        verbose=args.verbose,
+    )
+
     if args.verbose:
         print(f"kept {len(keep)}/{len(candidates)} frames")
         print(f"rejection threshold (align_error): {threshold:.8f}")
         print(f"rejection floor (ecc): {ecc_floor:.6f}")
         print(f"rejection threshold (shift): {shift_threshold:.4f}")
         print(f"rejection threshold (|theta|): {theta_threshold:.4f}")
+        print(f"wrote aligned intensity frames: {written_intensity}")
 
     stack_frames(candidates, output=args.output, clip_sigma=args.clip_sigma, crop=not args.no_crop, verbose=args.verbose)
 
