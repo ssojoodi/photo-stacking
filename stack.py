@@ -90,6 +90,7 @@ def write_aligned_intensity_frames(
     output_dir.mkdir(parents=True, exist_ok=True)
     written = 0
     anchor_fm = metrics_by_path.get(source_paths[0]) if source_paths else None
+    prev_aligned: np.ndarray | None = None
     for path in source_paths:
         fm = metrics_by_path.get(path)
         if kept_only and (fm is None or not fm.kept):
@@ -115,6 +116,10 @@ def write_aligned_intensity_frames(
             )
         # Mild low-pass filtering reduces frame-to-frame sensor noise in evaluator intensity exports.
         aligned = cv2.GaussianBlur(aligned, (0, 0), 0.6)
+        if prev_aligned is not None:
+            # Lightweight temporal smoothing reduces flicker while staying robust to occasional bad frames.
+            aligned = (0.82 * aligned) + (0.18 * prev_aligned)
+        prev_aligned = aligned.copy()
         write_intensity_png(aligned, output_dir / path.name)
         written += 1
         if verbose and written % 20 == 0:
