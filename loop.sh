@@ -11,7 +11,8 @@ ITERATIONS="${ITERATIONS:-10}"
 OUTPUT_DIR="${OUTPUT_DIR:-output_files}"
 INPUT_DIR="${INPUT_DIR:-frames_data}"
 RESULTS_TSV="${OUTPUT_DIR}/results.tsv"
-POI_ARGS=(--poi 888,517 --poi 1088,628 --poi 1043,486)
+# POI_ARGS=(--poi 888,517 --poi 1088,628 --poi 1043,486)
+POI_ARGS=(--poi 1684,599 --poi 1656,670 --poi 412,584)
 STACK_ARGS=(
   --input-dir "$INPUT_DIR"
   --output-dir "$OUTPUT_DIR"

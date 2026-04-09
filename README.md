@@ -123,5 +123,18 @@ Stacked mode builds a movie directly from stacked outputs like
 ./make_movie.sh stacked
 ```
 
+Directory mode builds a movie from all `frame_*.png` files in one folder:
+```
+./make_movie.sh dir output_files/poi_tracks_20260408_1459
+```
+
+By default, output is timestamped as
+`output_files/output_YYYYmmDD_HHMM.mp4`.
+You can override output filename as a second argument:
+```
+./make_movie.sh stacked my_movie.mp4
+./make_movie.sh dir output_files/poi_tracks_20260408_1459 my_movie.mp4
+```
+
 Environment overrides still work (for example `FPS`, `OUT_MP4`, `ROOT_DIR`,
 and in stacked mode `STACKED_GLOB`).
