@@ -1,7 +1,19 @@
 [project]
 name = "moon-photo-stacking"
 version = "0.1.0"
-requires-python = "==3.12.8"
+description = "Stack moon video frames into a cleaner composite image."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+keywords = ["astrophotography", "image-stacking", "moon", "opencv"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
 dependencies = [
     "numpy==2.4.4",
     "opencv-python==4.13.0.92",
