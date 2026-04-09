@@ -7,10 +7,19 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable
 
 import cv2
 import numpy as np
+
+EPSILON = 1e-9
+FORWARD_BACKWARD_TRACK_THRESHOLD = 1.5
+POI_TRACK_CRITERIA = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+ECC_CRITERIA = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-6)
+TEMPORAL_SMOOTH_KERNEL = np.array([1.0, 5.0, 8.0, 5.0, 1.0], dtype=np.float32)
+TEMPORAL_SMOOTH_OFFSETS = np.array([-2, -1, 0, 1, 2], dtype=np.int32)
+EMPTY_POINTS = np.zeros((0, 1, 2), dtype=np.float32)
+
+POITrack = tuple[np.ndarray, np.ndarray]
 
 
 @dataclass
@@ -26,57 +35,192 @@ class FrameMetrics:
     kept: bool = False
 
 
+@dataclass(frozen=True)
+class OutputPaths:
+    stacked_image: Path
+    debug_csv: Path
+    intensity_dir: Path
+    poi_tracks_dir: Path | None
+
+
+@dataclass(frozen=True)
+class RejectionThresholds:
+    align_error: float
+    ecc_floor: float
+    shift: float
+    rotation_deg: float
+
+
+@dataclass(frozen=True)
+class WeightReferences:
+    sharpness: float
+    align_error: float
+    ecc: float
+    motion: float
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description=(
             "Moon photo stacker: ranks frames by sharpness, aligns by translation, "
             "rejects outliers, and performs robust sigma-clipped weighted stacking."
         )
     )
-    p.add_argument("--input-dir", type=Path, default=Path("frames_data"))
-    p.add_argument("--pattern", type=str, default="frame_*.png")
-    p.add_argument("--output", type=Path, default=Path("moon_stack_uv.png"))
-    p.add_argument("--output-dir", type=Path, default=Path("output_files"))
-    p.add_argument("--max-candidates", type=int, default=120)
-    p.add_argument("--min-keep", type=int, default=16)
-    p.add_argument("--reject-mad", type=float, default=3.0)
-    p.add_argument("--max-shift", type=float, default=40.0)
-    p.add_argument("--max-rotation-deg", type=float, default=3.0)
-    p.add_argument("--clip-sigma", type=float, default=2.5)
-    p.add_argument("--no-crop", action="store_true")
-    p.add_argument("--debug-csv", type=Path, default=None)
-    p.add_argument(
+    parser.add_argument("--input-dir", type=Path, default=Path("frames_data"))
+    parser.add_argument("--pattern", type=str, default="frame_*.png")
+    parser.add_argument("--output", type=Path, default=Path("moon_stack_uv.png"))
+    parser.add_argument("--output-dir", type=Path, default=Path("output_files"))
+    parser.add_argument("--max-candidates", type=int, default=120)
+    parser.add_argument("--min-keep", type=int, default=16)
+    parser.add_argument("--reject-mad", type=float, default=3.0)
+    parser.add_argument("--max-shift", type=float, default=40.0)
+    parser.add_argument("--max-rotation-deg", type=float, default=3.0)
+    parser.add_argument("--clip-sigma", type=float, default=2.5)
+    parser.add_argument("--no-crop", action="store_true")
+    parser.add_argument("--debug-csv", type=Path, default=None)
+    parser.add_argument(
         "--poi",
         action="append",
         default=[],
         metavar="X,Y",
         help="Point of interest on first frame (repeat flag for multiple points). Example: --poi 960,540",
     )
-    p.add_argument(
+    parser.add_argument(
         "--select-poi",
         action="store_true",
         help="Open first frame, select POIs, print coordinates, and exit.",
     )
-    p.add_argument(
+    parser.add_argument(
         "--poi-count",
         type=int,
         default=None,
         help="Optional target number of POIs to select in GUI mode.",
     )
-    p.add_argument("--verbose", action="store_true")
-    return p.parse_args()
+    parser.add_argument("--verbose", action="store_true")
+    return parser.parse_args()
 
 
 def stamp_path(path: Path, stamp: str, output_dir: Path) -> Path:
     return output_dir / f"{path.stem}_{stamp}{path.suffix}"
 
 
+def empty_points() -> np.ndarray:
+    return EMPTY_POINTS.copy()
+
+
+def build_output_paths(
+    output_dir: Path,
+    output_name: Path,
+    debug_csv_name: Path | None,
+    timestamp: str,
+    has_poi: bool,
+) -> OutputPaths:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    debug_name = debug_csv_name or Path("stack_debug.csv")
+    intensity_dir = output_dir / f"frame_intensity_{timestamp}"
+    intensity_dir.mkdir(parents=True, exist_ok=True)
+    poi_tracks_dir = output_dir / f"poi_tracks_{timestamp}" if has_poi else None
+    return OutputPaths(
+        stacked_image=stamp_path(output_name, timestamp, output_dir),
+        debug_csv=stamp_path(debug_name, timestamp, output_dir),
+        intensity_dir=intensity_dir,
+        poi_tracks_dir=poi_tracks_dir,
+    )
+
+
+def collect_input_paths(input_dir: Path, pattern: str) -> list[Path]:
+    if not input_dir.exists():
+        raise RuntimeError(f"Input dir not found: {input_dir}")
+    paths = sorted(input_dir.glob(pattern))
+    if len(paths) < 2:
+        raise RuntimeError(f"Need at least 2 images matching {pattern} in {input_dir}")
+    return paths
+
+
 def write_intensity_png(gray_float: np.ndarray, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     gray_u8 = np.clip(gray_float * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-    ok = cv2.imwrite(str(out_path), gray_u8)
-    if not ok:
+    if not cv2.imwrite(str(out_path), gray_u8):
         raise RuntimeError(f"Failed to write intensity PNG: {out_path}")
+
+
+def write_color_png(image_float: np.ndarray, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    image_u8 = np.clip(image_float * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    if not cv2.imwrite(str(out_path), image_u8):
+        raise RuntimeError(f"Failed to write output PNG: {out_path}")
+
+
+def export_quality_score(frame: FrameMetrics | None) -> float:
+    if frame is None:
+        return 0.75
+
+    keep_term = 1.0 if frame.kept else 0.20
+    ecc_term = float(min(1.2, max(0.4, frame.ecc + 0.2)))
+    error_term = float(1.0 / (1.0 + (28.0 * max(0.0, frame.align_error))))
+    return max(0.2, min(1.5, keep_term * ecc_term * error_term))
+
+
+def relative_euclidean_matrix(anchor: FrameMetrics, current: FrameMetrics) -> np.ndarray:
+    current_matrix = euclidean_matrix(current.theta_deg, current.dx, current.dy)
+    anchor_matrix = euclidean_matrix(anchor.theta_deg, anchor.dx, anchor.dy)
+
+    current_h = np.eye(3, dtype=np.float32)
+    anchor_h = np.eye(3, dtype=np.float32)
+    current_h[:2, :] = current_matrix
+    anchor_h[:2, :] = anchor_matrix
+    return (np.linalg.inv(anchor_h) @ current_h)[:2, :].astype(np.float32)
+
+
+def align_gray_to_anchor(gray: np.ndarray, frame: FrameMetrics | None, anchor: FrameMetrics | None) -> np.ndarray:
+    if frame is None or anchor is None:
+        return gray
+
+    relative_matrix = relative_euclidean_matrix(anchor, frame)
+    return cv2.warpAffine(
+        gray,
+        relative_matrix,
+        (gray.shape[1], gray.shape[0]),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT,
+        borderValue=0.0,
+    )
+
+
+def temporally_smooth_intensity_frames(frames: list[np.ndarray], quality_scores: list[float]) -> list[np.ndarray]:
+    smoothed_frames: list[np.ndarray] = []
+    for index, frame in enumerate(frames):
+        weighted_sum = np.zeros_like(frame, dtype=np.float32)
+        total_weight = 0.0
+        for tap, offset in zip(TEMPORAL_SMOOTH_KERNEL, TEMPORAL_SMOOTH_OFFSETS):
+            neighbor_index = index + int(offset)
+            if neighbor_index < 0 or neighbor_index >= len(frames):
+                continue
+            weight = float(tap * quality_scores[neighbor_index])
+            weighted_sum += frames[neighbor_index] * weight
+            total_weight += weight
+        if total_weight > 1e-8:
+            smoothed_frames.append(weighted_sum / total_weight)
+        else:
+            smoothed_frames.append(frame)
+    return smoothed_frames
+
+
+def stabilize_intensity_sequence(frames: list[np.ndarray], quality_scores: list[float]) -> list[np.ndarray]:
+    stabilized_frames: list[np.ndarray] = []
+    previous_frame: np.ndarray | None = None
+
+    for frame, quality in zip(frames, quality_scores):
+        quality_norm = min(1.0, max(0.0, quality))
+        output = frame
+        if previous_frame is not None:
+            blend_alpha = 0.32 + (0.30 * quality_norm)
+            output = (blend_alpha * output) + ((1.0 - blend_alpha) * previous_frame)
+            max_step = 0.008 + (0.016 * quality_norm)
+            output = previous_frame + np.clip(output - previous_frame, -max_step, max_step)
+        stabilized_frames.append(output)
+        previous_frame = output
+    return stabilized_frames
 
 
 def write_aligned_intensity_frames(
@@ -88,93 +232,41 @@ def write_aligned_intensity_frames(
     verbose: bool,
 ) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
-    anchor_fm = metrics_by_path.get(source_paths[0]) if source_paths else None
+    anchor_frame = metrics_by_path.get(source_paths[0]) if source_paths else None
+
     export_paths: list[Path] = []
     aligned_frames: list[np.ndarray] = []
     quality_scores: list[float] = []
     for path in source_paths:
-        fm = metrics_by_path.get(path)
-        if kept_only and (fm is None or not fm.kept):
+        frame = metrics_by_path.get(path)
+        if kept_only and (frame is None or not frame.kept):
             continue
-        gray = gray_cache[path]
-        if fm is None or anchor_fm is None:
-            aligned = gray
-        else:
-            m_cur = euclidean_matrix(fm.theta_deg, fm.dx, fm.dy)
-            m_anchor = euclidean_matrix(anchor_fm.theta_deg, anchor_fm.dx, anchor_fm.dy)
-            h_cur = np.eye(3, dtype=np.float32)
-            h_anchor = np.eye(3, dtype=np.float32)
-            h_cur[:2, :] = m_cur
-            h_anchor[:2, :] = m_anchor
-            m_rel = (np.linalg.inv(h_anchor) @ h_cur)[:2, :].astype(np.float32)
-            aligned = cv2.warpAffine(
-                gray,
-                m_rel,
-                (gray.shape[1], gray.shape[0]),
-                flags=cv2.INTER_LINEAR,
-                borderMode=cv2.BORDER_REFLECT,
-                borderValue=0.0,
-            )
-        # Mild low-pass filtering reduces frame-to-frame sensor noise in evaluator intensity exports.
+
+        aligned = align_gray_to_anchor(gray_cache[path], frame, anchor_frame)
         aligned = cv2.GaussianBlur(aligned, (0, 0), 0.8)
+
         export_paths.append(path)
         aligned_frames.append(aligned)
-        if fm is None:
-            quality_scores.append(0.75)
-        else:
-            # Kept frames get full trust; rejected frames contribute with much lower confidence.
-            keep_term = 1.0 if fm.kept else 0.20
-            ecc_term = float(min(1.2, max(0.4, fm.ecc + 0.2)))
-            err_term = float(1.0 / (1.0 + (28.0 * max(0.0, fm.align_error))))
-            quality_scores.append(max(0.2, min(1.5, keep_term * ecc_term * err_term)))
+        quality_scores.append(export_quality_score(frame))
 
     if not export_paths:
         return 0
 
-    # Symmetric temporal smoothing with quality-aware weights to reduce jitter while avoiding lag.
-    kernel = np.array([1.0, 5.0, 8.0, 5.0, 1.0], dtype=np.float32)
-    offsets = np.array([-2, -1, 0, 1, 2], dtype=np.int32)
+    smoothed_frames = temporally_smooth_intensity_frames(aligned_frames, quality_scores)
+    stabilized_frames = stabilize_intensity_sequence(smoothed_frames, quality_scores)
 
-    smoothed_frames: list[np.ndarray] = []
-    for i, (_path, aligned) in enumerate(zip(export_paths, aligned_frames)):
-        weighted = np.zeros_like(aligned, dtype=np.float32)
-        wsum = 0.0
-        for tap, off in zip(kernel, offsets):
-            j = i + int(off)
-            if j < 0 or j >= len(aligned_frames):
-                continue
-            w = float(tap * quality_scores[j])
-            weighted += aligned_frames[j] * w
-            wsum += w
-        if wsum > 1e-8:
-            aligned_out = weighted / wsum
-        else:
-            aligned_out = aligned
-        smoothed_frames.append(aligned_out)
-
-    written = 0
-    prev_out: np.ndarray | None = None
-    for i, (path, aligned_out) in enumerate(zip(export_paths, smoothed_frames)):
-        q = quality_scores[i]
-        q_norm = min(1.0, max(0.0, q / 1.0))
-        if prev_out is not None:
-            alpha = 0.32 + (0.30 * q_norm)
-            aligned_out = (alpha * aligned_out) + ((1.0 - alpha) * prev_out)
-            delta = 0.008 + (0.016 * q_norm)
-            aligned_out = prev_out + np.clip(aligned_out - prev_out, -delta, delta)
-        prev_out = aligned_out
-        write_intensity_png(aligned_out, output_dir / path.name)
-        written += 1
-        if verbose and written % 20 == 0:
-            print(f"[intensity] wrote {written} frames")
-    return written
+    for index, (path, frame) in enumerate(zip(export_paths, stabilized_frames), start=1):
+        write_intensity_png(frame, output_dir / path.name)
+        if verbose and index % 20 == 0:
+            print(f"[intensity] wrote {index} frames")
+    return len(export_paths)
 
 
 def read_color(path: Path) -> np.ndarray:
-    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
-    if img is None:
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
         raise RuntimeError(f"Failed to read image: {path}")
-    return img
+    return image
 
 
 def to_gray_float(img_bgr_u8: np.ndarray) -> np.ndarray:
@@ -197,7 +289,7 @@ def parse_poi_list(poi_tokens: list[str], width: int, height: int) -> np.ndarray
             raise RuntimeError(f"--poi value '{token}' is outside frame bounds 0..{width-1}, 0..{height-1}.")
         points.append([x, y])
     if not points:
-        return np.zeros((0, 1, 2), dtype=np.float32)
+        return empty_points()
     return np.array(points, dtype=np.float32).reshape(-1, 1, 2)
 
 
@@ -210,24 +302,23 @@ def select_poi_interactive(first_frame: np.ndarray, target_count: int | None = N
 
     def on_mouse(event: int, x: int, y: int, _flags: int, _param: object) -> None:
         nonlocal done
-        if event == cv2.EVENT_LBUTTONDOWN:
-            if 0 <= x < frame_w and 0 <= y < frame_h:
-                points.append([float(x), float(y)])
-                if target_count is not None and len(points) >= target_count:
-                    done = True
+        if event == cv2.EVENT_LBUTTONDOWN and 0 <= x < frame_w and 0 <= y < frame_h:
+            points.append([float(x), float(y)])
+            if target_count is not None and len(points) >= target_count:
+                done = True
 
     try:
         cv2.namedWindow(window, cv2.WINDOW_NORMAL)
         cv2.setMouseCallback(window, on_mouse)
         while not done:
             canvas = first_frame.copy()
-            for i, pt in enumerate(points, start=1):
-                x = int(round(pt[0]))
-                y = int(round(pt[1]))
+            for index, point in enumerate(points, start=1):
+                x = int(round(point[0]))
+                y = int(round(point[1]))
                 cv2.circle(canvas, (x, y), 4, (0, 255, 0), thickness=-1, lineType=cv2.LINE_AA)
                 cv2.putText(
                     canvas,
-                    str(i),
+                    str(index),
                     (x + 6, y - 6),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.45,
@@ -237,12 +328,11 @@ def select_poi_interactive(first_frame: np.ndarray, target_count: int | None = N
                 )
             cv2.imshow(window, canvas)
             key = cv2.waitKey(20) & 0xFF
-            if key in (13, 10, 32):  # Enter / Space
+            if key in (13, 10, 32):
                 break
-            if key in (8, 127):  # Backspace / Delete
-                if points:
-                    points.pop()
-            if key in (27, ord("q")):  # ESC / q
+            if key in (8, 127) and points:
+                points.pop()
+            if key in (27, ord("q")):
                 cancelled = True
                 break
     except cv2.error as exc:
@@ -250,359 +340,424 @@ def select_poi_interactive(first_frame: np.ndarray, target_count: int | None = N
     finally:
         cv2.destroyAllWindows()
 
-    if cancelled:
-        return np.zeros((0, 1, 2), dtype=np.float32)
-    if not points:
-        return np.zeros((0, 1, 2), dtype=np.float32)
+    if cancelled or not points:
+        return empty_points()
     return np.array(points, dtype=np.float32).reshape(-1, 1, 2)
 
 
+def format_poi_flags(points: np.ndarray) -> str:
+    return " ".join(
+        f"--poi {int(round(float(point[0])))},{int(round(float(point[1])))}"
+        for point in points.reshape(-1, 2)
+    )
+
+
+def handle_poi_selection_mode(first_frame: np.ndarray, target_count: int | None) -> None:
+    gui_points = select_poi_interactive(first_frame, target_count=target_count)
+    if gui_points.size == 0:
+        print("No POIs selected.")
+        return
+
+    print("Selected POIs:")
+    for point in gui_points.reshape(-1, 2):
+        x = int(round(float(point[0])))
+        y = int(round(float(point[1])))
+        print(f"{x},{y}")
+    print("CLI form:")
+    print(f"uv run stack.py {format_poi_flags(gui_points)}")
+
+
 def draw_poi_circles(img_bgr: np.ndarray, points: np.ndarray, alive: np.ndarray) -> np.ndarray:
-    out = img_bgr.copy()
-    for i, pt in enumerate(points.reshape(-1, 2)):
-        x = int(round(float(pt[0])))
-        y = int(round(float(pt[1])))
-        color = (0, 255, 0) if bool(alive[i]) else (0, 0, 255)
-        cv2.circle(out, (x, y), 4, color, thickness=-1, lineType=cv2.LINE_AA)
-    return out
+    output = img_bgr.copy()
+    for index, point in enumerate(points.reshape(-1, 2)):
+        x = int(round(float(point[0])))
+        y = int(round(float(point[1])))
+        color = (0, 255, 0) if bool(alive[index]) else (0, 0, 255)
+        cv2.circle(output, (x, y), 4, color, thickness=-1, lineType=cv2.LINE_AA)
+    return output
+
+
+def write_poi_frame(image: np.ndarray, out_path: Path) -> None:
+    if not cv2.imwrite(str(out_path), image):
+        raise RuntimeError(f"Failed to write POI annotated frame: {out_path}")
+
+
+def track_poi_step(prev_gray: np.ndarray, cur_gray: np.ndarray, points: np.ndarray, alive: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    next_points, forward_status, _ = cv2.calcOpticalFlowPyrLK(
+        prev_gray,
+        cur_gray,
+        points,
+        None,
+        winSize=(21, 21),
+        maxLevel=3,
+        criteria=POI_TRACK_CRITERIA,
+    )
+    if next_points is None or forward_status is None:
+        return points, np.zeros_like(alive)
+
+    back_points, backward_status, _ = cv2.calcOpticalFlowPyrLK(
+        cur_gray,
+        prev_gray,
+        next_points,
+        None,
+        winSize=(21, 21),
+        maxLevel=3,
+        criteria=POI_TRACK_CRITERIA,
+    )
+    if back_points is None or backward_status is None:
+        return points, np.zeros_like(alive)
+
+    forward_ok = forward_status.reshape(-1).astype(bool)
+    backward_ok = backward_status.reshape(-1).astype(bool)
+    backward_error = np.linalg.norm(points.reshape(-1, 2) - back_points.reshape(-1, 2), axis=1)
+    tracked_ok = forward_ok & backward_ok & (backward_error <= FORWARD_BACKWARD_TRACK_THRESHOLD)
+
+    updated_points = points.copy()
+    updated_points[tracked_ok] = next_points[tracked_ok]
+    return updated_points, alive & tracked_ok
 
 
 def track_and_annotate_poi(
-    paths: list[Path], initial_points: np.ndarray, output_dir: Path, verbose: bool
-) -> dict[Path, tuple[np.ndarray, np.ndarray]]:
+    paths: list[Path],
+    initial_points: np.ndarray,
+    output_dir: Path,
+    verbose: bool,
+) -> dict[Path, POITrack]:
     if not paths or initial_points.size == 0:
         return {}
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    prev_color = read_color(paths[0])
-    prev_gray_u8 = cv2.cvtColor(prev_color, cv2.COLOR_BGR2GRAY)
+    previous_color = read_color(paths[0])
+    previous_gray = cv2.cvtColor(previous_color, cv2.COLOR_BGR2GRAY)
     points = initial_points.copy()
     alive = np.ones((points.shape[0],), dtype=bool)
-    tracked: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
-    tracked[paths[0]] = (points.reshape(-1, 2).copy(), alive.copy())
 
-    first_annotated = draw_poi_circles(prev_color, points, alive)
-    if not cv2.imwrite(str(output_dir / paths[0].name), first_annotated):
-        raise RuntimeError(f"Failed to write POI annotated frame: {output_dir / paths[0].name}")
+    tracked: dict[Path, POITrack] = {
+        paths[0]: (points.reshape(-1, 2).copy(), alive.copy())
+    }
+    write_poi_frame(draw_poi_circles(previous_color, points, alive), output_dir / paths[0].name)
 
-    lk_criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
-    for i, path in enumerate(paths[1:], start=2):
+    for index, path in enumerate(paths[1:], start=2):
         color = read_color(path)
-        gray_u8 = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+        points, alive = track_poi_step(previous_gray, gray, points, alive)
 
-        next_points, status, _ = cv2.calcOpticalFlowPyrLK(
-            prev_gray_u8,
-            gray_u8,
-            points,
-            None,
-            winSize=(21, 21),
-            maxLevel=3,
-            criteria=lk_criteria,
-        )
-        if next_points is None or status is None:
-            alive[:] = False
-        else:
-            back_points, back_status, _ = cv2.calcOpticalFlowPyrLK(
-                gray_u8,
-                prev_gray_u8,
-                next_points,
-                None,
-                winSize=(21, 21),
-                maxLevel=3,
-                criteria=lk_criteria,
-            )
-            if back_points is None or back_status is None:
-                alive[:] = False
-            else:
-                fwd_ok = status.reshape(-1).astype(bool)
-                bwd_ok = back_status.reshape(-1).astype(bool)
-                fb_err = np.linalg.norm(points.reshape(-1, 2) - back_points.reshape(-1, 2), axis=1)
-                tracked_ok = fwd_ok & bwd_ok & (fb_err <= 1.5)
-                points[tracked_ok] = next_points[tracked_ok]
-                alive &= tracked_ok
-
-        annotated = draw_poi_circles(color, points, alive)
         out_path = output_dir / path.name
-        if not cv2.imwrite(str(out_path), annotated):
-            raise RuntimeError(f"Failed to write POI annotated frame: {out_path}")
+        write_poi_frame(draw_poi_circles(color, points, alive), out_path)
         tracked[path] = (points.reshape(-1, 2).copy(), alive.copy())
-        prev_gray_u8 = gray_u8
-        if verbose and (i % 20 == 0 or i == len(paths)):
-            print(f"[poi] annotated {i}/{len(paths)} frames")
+        previous_gray = gray
+
+        if verbose and (index % 20 == 0 or index == len(paths)):
+            print(f"[poi] annotated {index}/{len(paths)} frames")
     return tracked
 
 
 def center_roi(gray: np.ndarray, frac: float = 0.82) -> np.ndarray:
-    h, w = gray.shape
-    hh = max(16, int(h * frac))
-    ww = max(16, int(w * frac))
-    y0 = (h - hh) // 2
-    x0 = (w - ww) // 2
-    return gray[y0 : y0 + hh, x0 : x0 + ww]
+    height, width = gray.shape
+    roi_height = max(16, int(height * frac))
+    roi_width = max(16, int(width * frac))
+    y0 = (height - roi_height) // 2
+    x0 = (width - roi_width) // 2
+    return gray[y0 : y0 + roi_height, x0 : x0 + roi_width]
 
 
 def sharpness_score(gray: np.ndarray) -> float:
     roi = center_roi(gray)
-    lap = cv2.Laplacian(roi, cv2.CV_32F, ksize=3)
-    return float(lap.var())
+    laplacian = cv2.Laplacian(roi, cv2.CV_32F, ksize=3)
+    return float(laplacian.var())
 
 
 def preprocess_for_alignment(gray: np.ndarray) -> np.ndarray:
-    blur = cv2.GaussianBlur(gray, (0, 0), 1.2)
-    band = blur - cv2.GaussianBlur(blur, (0, 0), 4.0)
-    m = float(np.mean(band))
-    s = float(np.std(band) + 1e-6)
-    return (band - m) / s
+    blurred = cv2.GaussianBlur(gray, (0, 0), 1.2)
+    band_pass = blurred - cv2.GaussianBlur(blurred, (0, 0), 4.0)
+    mean_value = float(np.mean(band_pass))
+    std_value = float(np.std(band_pass) + 1e-6)
+    return (band_pass - mean_value) / std_value
 
 
 def build_hann(shape: tuple[int, int]) -> np.ndarray:
-    h, w = shape
-    return cv2.createHanningWindow((w, h), cv2.CV_32F)
-
-
-def warp_translation(
-    img: np.ndarray, dx: float, dy: float, flags: int, border_mode: int, border_value: float = 0.0
-) -> np.ndarray:
-    h, w = img.shape[:2]
-    m = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]], dtype=np.float32)
-    return cv2.warpAffine(img, m, (w, h), flags=flags, borderMode=border_mode, borderValue=border_value)
+    height, width = shape
+    return cv2.createHanningWindow((width, height), cv2.CV_32F)
 
 
 def warp_euclidean(
-    img: np.ndarray, theta_deg: float, dx: float, dy: float, flags: int, border_mode: int, border_value: float = 0.0
+    img: np.ndarray,
+    theta_deg: float,
+    dx: float,
+    dy: float,
+    flags: int,
+    border_mode: int,
+    border_value: float = 0.0,
 ) -> np.ndarray:
-    h, w = img.shape[:2]
-    m = euclidean_matrix(theta_deg, dx, dy)
-    return cv2.warpAffine(img, m, (w, h), flags=flags, borderMode=border_mode, borderValue=border_value)
+    height, width = img.shape[:2]
+    matrix = euclidean_matrix(theta_deg, dx, dy)
+    return cv2.warpAffine(img, matrix, (width, height), flags=flags, borderMode=border_mode, borderValue=border_value)
 
 
 def euclidean_matrix(theta_deg: float, dx: float, dy: float) -> np.ndarray:
-    t = math.radians(theta_deg)
-    c = math.cos(t)
-    s = math.sin(t)
-    return np.array([[c, -s, dx], [s, c, dy]], dtype=np.float32)
+    radians = math.radians(theta_deg)
+    cosine = math.cos(radians)
+    sine = math.sin(radians)
+    return np.array([[cosine, -sine, dx], [sine, cosine, dy]], dtype=np.float32)
 
 
 def estimate_transform(
-    ref_gray: np.ndarray, cur_gray: np.ndarray, max_shift: float, max_rotation_deg: float
+    ref_gray: np.ndarray,
+    cur_gray: np.ndarray,
+    max_shift: float,
+    max_rotation_deg: float,
 ) -> tuple[float, float, float, float]:
-    ref_p = preprocess_for_alignment(ref_gray)
-    cur_p = preprocess_for_alignment(cur_gray)
-    window = build_hann(ref_p.shape)
-    (dx0, dy0), _ = cv2.phaseCorrelate(ref_p, cur_p, window)
+    ref_preprocessed = preprocess_for_alignment(ref_gray)
+    cur_preprocessed = preprocess_for_alignment(cur_gray)
+    window = build_hann(ref_preprocessed.shape)
+    (dx0, dy0), _ = cv2.phaseCorrelate(ref_preprocessed, cur_preprocessed, window)
 
     warp = np.array([[1.0, 0.0, float(dx0)], [0.0, 1.0, float(dy0)]], dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-6)
     ecc = 0.0
     try:
         ecc, warp = cv2.findTransformECC(
-            ref_p, cur_p, warp, cv2.MOTION_EUCLIDEAN, criteria, inputMask=None, gaussFiltSize=5
+            ref_preprocessed,
+            cur_preprocessed,
+            warp,
+            cv2.MOTION_EUCLIDEAN,
+            ECC_CRITERIA,
+            inputMask=None,
+            gaussFiltSize=5,
         )
     except cv2.error:
         pass
 
-    c = float(warp[0, 0])
-    s = float(warp[1, 0])
-    theta_deg = math.degrees(math.atan2(s, c))
+    cosine = float(warp[0, 0])
+    sine = float(warp[1, 0])
+    theta_deg = math.degrees(math.atan2(sine, cosine))
     dx = float(warp[0, 2])
     dy = float(warp[1, 2])
     if math.hypot(dx, dy) > max_shift or abs(theta_deg) > max_rotation_deg:
-        # Leave it as-is so this frame is likely rejected later by residual error.
         return dx, dy, theta_deg, ecc
     return dx, dy, theta_deg, ecc
 
 
 def alignment_error(ref_gray: np.ndarray, cur_gray: np.ndarray, dx: float, dy: float, theta_deg: float) -> float:
     aligned = warp_euclidean(
-        cur_gray, theta_deg, dx, dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_REFLECT
+        cur_gray,
+        theta_deg,
+        dx,
+        dy,
+        flags=cv2.INTER_LINEAR,
+        border_mode=cv2.BORDER_REFLECT,
     ).astype(np.float32)
-    r_roi = center_roi(ref_gray, frac=0.8)
-    a_roi = center_roi(aligned, frac=0.8)
+    ref_roi = center_roi(ref_gray, frac=0.8)
+    aligned_roi = center_roi(aligned, frac=0.8)
 
-    rgx = cv2.Sobel(r_roi, cv2.CV_32F, 1, 0, ksize=3)
-    rgy = cv2.Sobel(r_roi, cv2.CV_32F, 0, 1, ksize=3)
-    agx = cv2.Sobel(a_roi, cv2.CV_32F, 1, 0, ksize=3)
-    agy = cv2.Sobel(a_roi, cv2.CV_32F, 0, 1, ksize=3)
+    ref_grad_x = cv2.Sobel(ref_roi, cv2.CV_32F, 1, 0, ksize=3)
+    ref_grad_y = cv2.Sobel(ref_roi, cv2.CV_32F, 0, 1, ksize=3)
+    aligned_grad_x = cv2.Sobel(aligned_roi, cv2.CV_32F, 1, 0, ksize=3)
+    aligned_grad_y = cv2.Sobel(aligned_roi, cv2.CV_32F, 0, 1, ksize=3)
 
-    d = np.abs(rgx - agx) + np.abs(rgy - agy)
-    return float(np.mean(d))
+    difference = np.abs(ref_grad_x - aligned_grad_x) + np.abs(ref_grad_y - aligned_grad_y)
+    return float(np.mean(difference))
 
 
 def robust_threshold(values: np.ndarray, reject_mad: float) -> float:
-    med = float(np.median(values))
-    mad = float(np.median(np.abs(values - med)) + 1e-9)
+    median = float(np.median(values))
+    mad = float(np.median(np.abs(values - median)) + EPSILON)
     sigma = 1.4826 * mad
-    return med + reject_mad * sigma
+    return median + reject_mad * sigma
 
 
 def robust_low_threshold(values: np.ndarray, reject_mad: float) -> float:
-    med = float(np.median(values))
-    mad = float(np.median(np.abs(values - med)) + 1e-9)
+    median = float(np.median(values))
+    mad = float(np.median(np.abs(values - median)) + EPSILON)
     sigma = 1.4826 * mad
-    return med - reject_mad * sigma
+    return median - reject_mad * sigma
 
 
 def normalize_weight(
     sharpness: float,
-    align_error_val: float,
+    align_error_value: float,
     ecc: float,
     motion_norm: float,
-    sharp_ref: float,
-    err_ref: float,
-    ecc_ref: float,
-    motion_ref: float,
+    refs: WeightReferences,
 ) -> float:
-    sharp_term = min(2.0, max(0.2, sharpness / (sharp_ref + 1e-9)))
-    align_term = math.exp(-align_error_val / (err_ref + 1e-9))
-    ecc_term = min(1.4, max(0.35, ecc / (ecc_ref + 1e-9)))
-    motion_term = math.exp(-motion_norm / (motion_ref + 1e-9))
-    return float(sharp_term * align_term * ecc_term * motion_term)
+    sharpness_term = min(2.0, max(0.2, sharpness / (refs.sharpness + EPSILON)))
+    align_term = math.exp(-align_error_value / (refs.align_error + EPSILON))
+    ecc_term = min(1.4, max(0.35, ecc / (refs.ecc + EPSILON)))
+    motion_term = math.exp(-motion_norm / (refs.motion + EPSILON))
+    return float(sharpness_term * align_term * ecc_term * motion_term)
 
 
-def iter_keep(paths: Iterable[FrameMetrics]) -> list[FrameMetrics]:
-    return [x for x in paths if x.kept]
+def kept_frames(items: list[FrameMetrics]) -> list[FrameMetrics]:
+    return [item for item in items if item.kept]
 
 
 def normalized_motion(dx: float, dy: float, theta_deg: float, max_shift: float, max_rotation_deg: float) -> float:
-    shift_term = math.hypot(dx, dy) / (max_shift + 1e-9)
-    rot_term = abs(theta_deg) / (max_rotation_deg + 1e-9)
-    return float(shift_term + rot_term)
+    shift_term = math.hypot(dx, dy) / (max_shift + EPSILON)
+    rotation_term = abs(theta_deg) / (max_rotation_deg + EPSILON)
+    return float(shift_term + rotation_term)
 
 
-def compute_valid_mask(h: int, w: int, dx: float, dy: float, theta_deg: float) -> np.ndarray:
-    ones = np.ones((h, w), dtype=np.float32)
+def compute_valid_mask(height: int, width: int, dx: float, dy: float, theta_deg: float) -> np.ndarray:
+    ones = np.ones((height, width), dtype=np.float32)
     valid = warp_euclidean(
-        ones, theta_deg, dx, dy, flags=cv2.INTER_NEAREST, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
+        ones,
+        theta_deg,
+        dx,
+        dy,
+        flags=cv2.INTER_NEAREST,
+        border_mode=cv2.BORDER_CONSTANT,
+        border_value=0.0,
     )
     return valid[..., None]
 
 
 def phase_translation_response(ref_gray: np.ndarray, cur_gray: np.ndarray) -> tuple[float, float, float]:
-    ref_p = preprocess_for_alignment(ref_gray)
-    cur_p = preprocess_for_alignment(cur_gray)
-    window = build_hann(ref_p.shape)
-    (dx, dy), response = cv2.phaseCorrelate(ref_p, cur_p, window)
+    ref_preprocessed = preprocess_for_alignment(ref_gray)
+    cur_preprocessed = preprocess_for_alignment(cur_gray)
+    window = build_hann(ref_preprocessed.shape)
+    (dx, dy), response = cv2.phaseCorrelate(ref_preprocessed, cur_preprocessed, window)
     return float(dx), float(dy), float(response)
 
 
 def choose_reference_frame(
-    candidates: list[FrameMetrics], gray_cache: dict[Path, np.ndarray], max_shift: float
+    candidates: list[FrameMetrics],
+    gray_cache: dict[Path, np.ndarray],
+    max_shift: float,
 ) -> FrameMetrics:
     if len(candidates) <= 2:
         return candidates[0]
 
-    ref_pool = candidates[: min(10, len(candidates))]
+    reference_pool = candidates[: min(10, len(candidates))]
     probe_pool = candidates[: min(36, len(candidates))]
-    best_ref = ref_pool[0]
+    best_reference = reference_pool[0]
     best_score = float("inf")
 
-    for ref in ref_pool:
-        shift_vals: list[float] = []
-        resp_bad_vals: list[float] = []
-        ref_gray = gray_cache[ref.path]
-        for probe in probe_pool:
-            if probe.path == ref.path:
-                continue
-            dx, dy, response = phase_translation_response(ref_gray, gray_cache[probe.path])
-            shift_vals.append(min(math.hypot(dx, dy), max_shift * 2.0))
-            resp_clamped = min(1.0, max(0.0, response))
-            resp_bad_vals.append(1.0 - resp_clamped)
+    for reference in reference_pool:
+        shift_values: list[float] = []
+        bad_response_values: list[float] = []
+        reference_gray = gray_cache[reference.path]
 
-        if not shift_vals:
+        for probe in probe_pool:
+            if probe.path == reference.path:
+                continue
+            dx, dy, response = phase_translation_response(reference_gray, gray_cache[probe.path])
+            shift_values.append(min(math.hypot(dx, dy), max_shift * 2.0))
+            bad_response_values.append(1.0 - min(1.0, max(0.0, response)))
+
+        if not shift_values:
             continue
-        score = float(np.median(np.array(shift_vals, dtype=np.float64))) + (
-            0.5 * max_shift * float(np.median(np.array(resp_bad_vals, dtype=np.float64)))
+
+        score = float(np.median(np.array(shift_values, dtype=np.float64))) + (
+            0.5 * max_shift * float(np.median(np.array(bad_response_values, dtype=np.float64)))
         )
-        if score < best_score or (abs(score - best_score) <= 1e-9 and ref.sharpness > best_ref.sharpness):
-            best_ref = ref
+        if score < best_score or (abs(score - best_score) <= EPSILON and reference.sharpness > best_reference.sharpness):
+            best_reference = reference
             best_score = score
 
-    return best_ref
+    return best_reference
 
 
-def quality_rank_key(fm: FrameMetrics) -> tuple[float, float, float]:
-    # Lower alignment residual is best; higher ECC and sharpness break ties.
-    return (fm.align_error, -fm.ecc, -fm.sharpness)
+def quality_rank_key(frame: FrameMetrics) -> tuple[float, float, float]:
+    return (frame.align_error, -frame.ecc, -frame.sharpness)
 
 
 def quality_rank_multiplier(rank: int, total: int) -> float:
     if total <= 1:
         return 1.0
     t = rank / float(total - 1)
-    # Smoothly favor top-ranked kept frames without brittle hard cuts.
     return float(1.25 - 0.65 * t)
 
 
+def read_warped_color_frame(frame: FrameMetrics, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+    source = read_color(frame.path).astype(np.float32) / 255.0
+    warped = warp_euclidean(
+        source,
+        frame.theta_deg,
+        frame.dx,
+        frame.dy,
+        flags=cv2.INTER_LINEAR,
+        border_mode=cv2.BORDER_CONSTANT,
+        border_value=0.0,
+    ).astype(np.float64)
+    weighted_mask = compute_valid_mask(height, width, frame.dx, frame.dy, frame.theta_deg).astype(np.float64)
+    weighted_mask *= float(frame.weight)
+    return warped, weighted_mask
+
+
+def compute_stack_statistics(frames: list[FrameMetrics], height: int, width: int, verbose: bool) -> tuple[np.ndarray, np.ndarray]:
+    weighted_sum = np.zeros((height, width, 3), dtype=np.float64)
+    weighted_square_sum = np.zeros((height, width, 3), dtype=np.float64)
+    weight_sum = np.zeros((height, width, 3), dtype=np.float64)
+
+    for index, frame in enumerate(frames, start=1):
+        warped, weights = read_warped_color_frame(frame, height, width)
+        weighted_sum += warped * weights
+        weighted_square_sum += (warped * warped) * weights
+        weight_sum += weights
+        if verbose and index % 20 == 0:
+            print(f"[pass1] processed {index}/{len(frames)} frames")
+
+    mean = weighted_sum / np.maximum(weight_sum, 1e-12)
+    variance = np.maximum(weighted_square_sum / np.maximum(weight_sum, 1e-12) - mean * mean, 1e-12)
+    return mean, np.sqrt(variance)
+
+
+def compute_sigma_clipped_stack(
+    frames: list[FrameMetrics],
+    height: int,
+    width: int,
+    mean: np.ndarray,
+    std: np.ndarray,
+    clip_sigma: float,
+    verbose: bool,
+) -> np.ndarray:
+    clipped_sum = np.zeros((height, width, 3), dtype=np.float64)
+    clipped_weight_sum = np.zeros((height, width, 3), dtype=np.float64)
+
+    for index, frame in enumerate(frames, start=1):
+        warped, weights = read_warped_color_frame(frame, height, width)
+        keep_mask = np.abs(warped - mean) <= (clip_sigma * std)
+        clipped_weights = np.where(keep_mask, weights, 0.0)
+        clipped_sum += warped * clipped_weights
+        clipped_weight_sum += clipped_weights
+        if verbose and index % 20 == 0:
+            print(f"[pass2] processed {index}/{len(frames)} frames")
+
+    return np.where(clipped_weight_sum > 1e-12, clipped_sum / clipped_weight_sum, mean)
+
+
+def crop_stacked_image(image: np.ndarray, frames: list[FrameMetrics], verbose: bool) -> np.ndarray:
+    height, width = image.shape[:2]
+    max_dx = max(abs(frame.dx) for frame in frames)
+    max_dy = max(abs(frame.dy) for frame in frames)
+    margin_x = int(math.ceil(max_dx)) + 2
+    margin_y = int(math.ceil(max_dy)) + 2
+
+    if margin_x * 2 >= width - 10 or margin_y * 2 >= height - 10:
+        return image
+
+    if verbose:
+        print(f"cropped margins x={margin_x}, y={margin_y}")
+    return image[margin_y : height - margin_y, margin_x : width - margin_x]
+
+
 def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, crop: bool, verbose: bool) -> None:
-    kept = iter_keep(items)
-    if len(kept) < 2:
+    frames = kept_frames(items)
+    if len(frames) < 2:
         raise RuntimeError("Need at least 2 kept frames to stack.")
 
-    base = read_color(kept[0].path)
-    h, w = base.shape[:2]
-    sum_img = np.zeros((h, w, 3), dtype=np.float64)
-    sum_sq = np.zeros((h, w, 3), dtype=np.float64)
-    sum_w = np.zeros((h, w, 3), dtype=np.float64)
-
-    for i, fm in enumerate(kept, start=1):
-        src = read_color(fm.path).astype(np.float32) / 255.0
-        warped = warp_euclidean(
-            src, fm.theta_deg, fm.dx, fm.dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
-        )
-        valid = compute_valid_mask(h, w, fm.dx, fm.dy, fm.theta_deg)
-        w_img = valid * float(fm.weight)
-        wf = warped.astype(np.float64)
-        ww = w_img.astype(np.float64)
-
-        sum_img += wf * ww
-        sum_sq += (wf * wf) * ww
-        sum_w += ww
-        if verbose and i % 20 == 0:
-            print(f"[pass1] processed {i}/{len(kept)} frames")
-
-    mean = sum_img / np.maximum(sum_w, 1e-12)
-    var = np.maximum(sum_sq / np.maximum(sum_w, 1e-12) - mean * mean, 1e-12)
-    std = np.sqrt(var)
-
-    clip_sum = np.zeros_like(sum_img)
-    clip_w = np.zeros_like(sum_w)
-    for i, fm in enumerate(kept, start=1):
-        src = read_color(fm.path).astype(np.float32) / 255.0
-        warped = warp_euclidean(
-            src, fm.theta_deg, fm.dx, fm.dy, flags=cv2.INTER_LINEAR, border_mode=cv2.BORDER_CONSTANT, border_value=0.0
-        ).astype(np.float64)
-        valid = compute_valid_mask(h, w, fm.dx, fm.dy, fm.theta_deg).astype(np.float64)
-        ww = valid * float(fm.weight)
-        z_ok = np.abs(warped - mean) <= (clip_sigma * std)
-        ww_clipped = np.where(z_ok, ww, 0.0)
-        clip_sum += warped * ww_clipped
-        clip_w += ww_clipped
-        if verbose and i % 20 == 0:
-            print(f"[pass2] processed {i}/{len(kept)} frames")
-
-    stacked = np.where(clip_w > 1e-12, clip_sum / clip_w, mean)
+    base_image = read_color(frames[0].path)
+    height, width = base_image.shape[:2]
+    mean, std = compute_stack_statistics(frames, height, width, verbose)
+    stacked = compute_sigma_clipped_stack(frames, height, width, mean, std, clip_sigma, verbose)
     stacked = np.clip(stacked, 0.0, 1.0)
 
     if crop:
-        max_dx = max(abs(f.dx) for f in kept)
-        max_dy = max(abs(f.dy) for f in kept)
-        mx = int(math.ceil(max_dx)) + 2
-        my = int(math.ceil(max_dy)) + 2
-        if mx * 2 < w - 10 and my * 2 < h - 10:
-            stacked = stacked[my : h - my, mx : w - mx]
-            if verbose:
-                print(f"cropped margins x={mx}, y={my}")
+        stacked = crop_stacked_image(stacked, frames, verbose)
 
-    out_u8 = (stacked * 255.0 + 0.5).astype(np.uint8)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    ok = cv2.imwrite(str(output), out_u8)
-    if not ok:
-        raise RuntimeError(f"Failed to write output PNG: {output}")
+    write_color_png(stacked, output)
 
 
-def write_debug_csv(
-    items: list[FrameMetrics], path: Path, poi_tracks: dict[Path, tuple[np.ndarray, np.ndarray]] | None = None
-) -> None:
+def write_debug_csv(items: list[FrameMetrics], path: Path, poi_tracks: dict[Path, POITrack] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     poi_count = 0
     if poi_tracks:
@@ -610,229 +765,366 @@ def write_debug_csv(
         poi_count = int(poi_tracks[first_key][0].shape[0])
 
     poi_headers: list[str] = []
-    for i in range(poi_count):
-        poi_headers.extend([f"poi_{i+1}_x", f"poi_{i+1}_y", f"poi_{i+1}_ok"])
+    for index in range(poi_count):
+        poi_headers.extend([f"poi_{index+1}_x", f"poi_{index+1}_y", f"poi_{index+1}_ok"])
 
-    with path.open("w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(
+    with path.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
             ["path", "sharpness", "dx", "dy", "theta_deg", "ecc", "align_error", "weight", "kept", *poi_headers]
         )
-        for it in items:
+        for item in items:
             poi_values: list[str | int] = []
-            if poi_tracks and it.path in poi_tracks:
-                pts, alive = poi_tracks[it.path]
-                for j in range(poi_count):
+            if poi_tracks and item.path in poi_tracks:
+                points, alive = poi_tracks[item.path]
+                for index in range(poi_count):
                     poi_values.extend(
-                        [f"{float(pts[j, 0]):.2f}", f"{float(pts[j, 1]):.2f}", int(bool(alive[j]))]
+                        [f"{float(points[index, 0]):.2f}", f"{float(points[index, 1]):.2f}", int(bool(alive[index]))]
                     )
             else:
                 for _ in range(poi_count):
                     poi_values.extend(["", "", ""])
 
-            w.writerow(
+            writer.writerow(
                 [
-                    str(it.path),
-                    f"{it.sharpness:.8f}",
-                    f"{it.dx:.4f}",
-                    f"{it.dy:.4f}",
-                    f"{it.theta_deg:.4f}",
-                    f"{it.ecc:.6f}",
-                    f"{it.align_error:.8f}",
-                    f"{it.weight:.8f}",
-                    int(it.kept),
+                    str(item.path),
+                    f"{item.sharpness:.8f}",
+                    f"{item.dx:.4f}",
+                    f"{item.dy:.4f}",
+                    f"{item.theta_deg:.4f}",
+                    f"{item.ecc:.6f}",
+                    f"{item.align_error:.8f}",
+                    f"{item.weight:.8f}",
+                    int(item.kept),
                     *poi_values,
                 ]
             )
 
 
-def main() -> None:
-    args = parse_args()
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    args.output = stamp_path(args.output, timestamp, args.output_dir)
-    if args.debug_csv is None:
-        args.debug_csv = Path("stack_debug.csv")
-    args.debug_csv = stamp_path(args.debug_csv, timestamp, args.output_dir)
-    intensity_dir = args.output_dir / f"frame_intensity_{timestamp}"
-    intensity_dir.mkdir(parents=True, exist_ok=True)
-
-    if not args.input_dir.exists():
-        raise RuntimeError(f"Input dir not found: {args.input_dir}")
-
-    paths = sorted(args.input_dir.glob(args.pattern))
-    if len(paths) < 2:
-        raise RuntimeError(f"Need at least 2 images matching {args.pattern} in {args.input_dir}")
-
-    first = read_color(paths[0])
-    first_h, first_w = first.shape[:2]
-
-    if args.select_poi:
-        gui_points = select_poi_interactive(first, target_count=args.poi_count)
-        if gui_points.size == 0:
-            print("No POIs selected.")
-            return
-        print("Selected POIs:")
-        for pt in gui_points.reshape(-1, 2):
-            x = int(round(float(pt[0])))
-            y = int(round(float(pt[1])))
-            print(f"{x},{y}")
-        print("CLI form:")
-        poi_flags = " ".join(
-            [f"--poi {int(round(float(p[0])))},{int(round(float(p[1])))}" for p in gui_points.reshape(-1, 2)]
-        )
-        print(f"uv run stack.py {poi_flags}")
-        return
-
-    poi_output_dir = None
-    poi_tracks = None
-    poi_points = parse_poi_list(args.poi, width=first_w, height=first_h) if args.poi else np.zeros((0, 1, 2), dtype=np.float32)
-    if poi_points.size > 0:
-        poi_output_dir = args.output_dir / f"poi_tracks_{timestamp}"
-        poi_tracks = track_and_annotate_poi(paths, poi_points, poi_output_dir, verbose=args.verbose)
-
-    if args.verbose:
-        print(f"found {len(paths)} frames")
-        print(f"writing per-frame intensity PNGs to: {intensity_dir}")
-        if poi_output_dir is not None:
-            print(f"writing POI-tracking frames to: {poi_output_dir}")
-
-    all_metrics: list[FrameMetrics] = []
+def load_frame_cache(paths: list[Path]) -> tuple[list[FrameMetrics], dict[Path, np.ndarray]]:
+    metrics: list[FrameMetrics] = []
     gray_cache: dict[Path, np.ndarray] = {}
-    for p in paths:
-        color = read_color(p)
-        gray = to_gray_float(color)
-        gray_cache[p] = gray
-        all_metrics.append(FrameMetrics(path=p, sharpness=sharpness_score(gray)))
+    for path in paths:
+        gray = to_gray_float(read_color(path))
+        gray_cache[path] = gray
+        metrics.append(FrameMetrics(path=path, sharpness=sharpness_score(gray)))
 
-    all_metrics.sort(key=lambda x: x.sharpness, reverse=True)
-    candidates = all_metrics[: min(args.max_candidates, len(all_metrics))]
+    metrics.sort(key=lambda item: item.sharpness, reverse=True)
+    return metrics, gray_cache
+
+
+def candidate_frames(all_metrics: list[FrameMetrics], max_candidates: int) -> list[FrameMetrics]:
+    candidates = all_metrics[: min(max_candidates, len(all_metrics))]
     if len(candidates) < 2:
         raise RuntimeError("Not enough candidate frames after filtering.")
+    return candidates
 
-    ref = choose_reference_frame(candidates, gray_cache=gray_cache, max_shift=args.max_shift)
-    ref_gray = gray_cache[ref.path]
-    if args.verbose:
-        print(f"reference frame: {ref.path.name}, sharpness={ref.sharpness:.6f}")
-        print(f"candidate frames: {len(candidates)}")
 
-    for i, fm in enumerate(candidates, start=1):
-        gray = gray_cache[fm.path]
-        if fm.path == ref.path:
-            fm.dx, fm.dy, fm.theta_deg, fm.ecc, fm.align_error = 0.0, 0.0, 0.0, 1.0, 0.0
+def assign_alignment_metrics(
+    candidates: list[FrameMetrics],
+    reference: FrameMetrics,
+    gray_cache: dict[Path, np.ndarray],
+    max_shift: float,
+    max_rotation_deg: float,
+    verbose: bool,
+) -> None:
+    reference_gray = gray_cache[reference.path]
+    for index, frame in enumerate(candidates, start=1):
+        if frame.path == reference.path:
+            frame.dx = 0.0
+            frame.dy = 0.0
+            frame.theta_deg = 0.0
+            frame.ecc = 1.0
+            frame.align_error = 0.0
         else:
-            dx, dy, theta_deg, ecc = estimate_transform(ref_gray, gray, args.max_shift, args.max_rotation_deg)
-            err = alignment_error(ref_gray, gray, dx, dy, theta_deg)
-            fm.dx, fm.dy, fm.theta_deg, fm.ecc, fm.align_error = dx, dy, theta_deg, ecc, err
-        if args.verbose and (i % 20 == 0 or i == len(candidates)):
-            print(f"aligned {i}/{len(candidates)} frames")
+            dx, dy, theta_deg, ecc = estimate_transform(
+                reference_gray,
+                gray_cache[frame.path],
+                max_shift,
+                max_rotation_deg,
+            )
+            frame.dx = dx
+            frame.dy = dy
+            frame.theta_deg = theta_deg
+            frame.ecc = ecc
+            frame.align_error = alignment_error(reference_gray, gray_cache[frame.path], dx, dy, theta_deg)
 
-    errs = np.array([f.align_error for f in candidates if f.path != ref.path], dtype=np.float64)
-    if errs.size == 0:
+        if verbose and (index % 20 == 0 or index == len(candidates)):
+            print(f"aligned {index}/{len(candidates)} frames")
+
+
+def build_rejection_thresholds(
+    candidates: list[FrameMetrics],
+    reference: FrameMetrics,
+    reject_mad: float,
+    max_shift: float,
+    max_rotation_deg: float,
+) -> RejectionThresholds:
+    non_reference = [frame for frame in candidates if frame.path != reference.path]
+    errors = np.array([frame.align_error for frame in non_reference], dtype=np.float64)
+    if errors.size == 0:
         raise RuntimeError("No non-reference frames to evaluate.")
-    threshold = robust_threshold(errs, reject_mad=args.reject_mad)
-    shift_vals = np.array([math.hypot(f.dx, f.dy) for f in candidates if f.path != ref.path], dtype=np.float64)
-    theta_abs_vals = np.array([abs(f.theta_deg) for f in candidates if f.path != ref.path], dtype=np.float64)
-    ecc_vals = np.array([f.ecc for f in candidates if f.path != ref.path and f.ecc > 0.0], dtype=np.float64)
-    ecc_floor = robust_low_threshold(ecc_vals, reject_mad=args.reject_mad) if ecc_vals.size > 0 else -1.0
-    if shift_vals.size > 0:
-        shift_threshold = min(args.max_shift, robust_threshold(shift_vals, reject_mad=args.reject_mad))
-    else:
-        shift_threshold = args.max_shift
-    if theta_abs_vals.size > 0:
-        theta_threshold = min(args.max_rotation_deg, robust_threshold(theta_abs_vals, reject_mad=args.reject_mad))
-    else:
-        theta_threshold = args.max_rotation_deg
-    sorted_by_quality = sorted(candidates, key=quality_rank_key)
 
-    keep: list[FrameMetrics] = []
-    for fm in candidates:
-        shift = math.hypot(fm.dx, fm.dy)
-        theta_abs = abs(fm.theta_deg)
-        if fm.path == ref.path or (
-            fm.align_error <= threshold
-            and fm.ecc >= ecc_floor
-            and shift <= shift_threshold
-            and theta_abs <= theta_threshold
-        ):
-            keep.append(fm)
+    shifts = np.array([math.hypot(frame.dx, frame.dy) for frame in non_reference], dtype=np.float64)
+    rotations = np.array([abs(frame.theta_deg) for frame in non_reference], dtype=np.float64)
+    ecc_values = np.array([frame.ecc for frame in non_reference if frame.ecc > 0.0], dtype=np.float64)
 
-    if len(keep) < args.min_keep:
-        keep = sorted_by_quality[: max(args.min_keep, 2)]
-    else:
-        keep_cap = max(args.min_keep, int(round(0.6 * len(candidates))))
-        if len(keep) > keep_cap:
-            keep = sorted(keep, key=quality_rank_key)[:keep_cap]
+    shift_threshold = min(max_shift, robust_threshold(shifts, reject_mad=reject_mad)) if shifts.size > 0 else max_shift
+    rotation_threshold = (
+        min(max_rotation_deg, robust_threshold(rotations, reject_mad=reject_mad))
+        if rotations.size > 0
+        else max_rotation_deg
+    )
+    ecc_floor = robust_low_threshold(ecc_values, reject_mad=reject_mad) if ecc_values.size > 0 else -1.0
 
-    sharp_ref = float(np.percentile([f.sharpness for f in keep], 75))
-    keep_non_ref_err = [f.align_error for f in keep if f.path != ref.path]
-    if keep_non_ref_err:
-        err_ref = float(np.percentile(keep_non_ref_err, 60)) + 1e-6
-    else:
-        err_ref = threshold + 1e-6
-    keep_non_ref_ecc = [f.ecc for f in keep if f.path != ref.path and f.ecc > 0.0]
-    if keep_non_ref_ecc:
-        ecc_ref = float(np.percentile(keep_non_ref_ecc, 65)) + 1e-6
-    else:
-        ecc_ref = max(0.1, ecc_floor) + 1e-6
-    keep_non_ref_motion = [
-        normalized_motion(f.dx, f.dy, f.theta_deg, args.max_shift, args.max_rotation_deg)
-        for f in keep
-        if f.path != ref.path
+    return RejectionThresholds(
+        align_error=robust_threshold(errors, reject_mad=reject_mad),
+        ecc_floor=ecc_floor,
+        shift=shift_threshold,
+        rotation_deg=rotation_threshold,
+    )
+
+
+def frame_passes_thresholds(frame: FrameMetrics, reference: FrameMetrics, thresholds: RejectionThresholds) -> bool:
+    if frame.path == reference.path:
+        return True
+
+    shift = math.hypot(frame.dx, frame.dy)
+    rotation = abs(frame.theta_deg)
+    return (
+        frame.align_error <= thresholds.align_error
+        and frame.ecc >= thresholds.ecc_floor
+        and shift <= thresholds.shift
+        and rotation <= thresholds.rotation_deg
+    )
+
+
+def select_kept_frames(
+    candidates: list[FrameMetrics],
+    reference: FrameMetrics,
+    thresholds: RejectionThresholds,
+    min_keep: int,
+) -> list[FrameMetrics]:
+    ranked_candidates = sorted(candidates, key=quality_rank_key)
+    kept = [frame for frame in candidates if frame_passes_thresholds(frame, reference, thresholds)]
+
+    if len(kept) < min_keep:
+        return ranked_candidates[: max(min_keep, 2)]
+
+    keep_cap = max(min_keep, int(round(0.6 * len(candidates))))
+    if len(kept) > keep_cap:
+        return sorted(kept, key=quality_rank_key)[:keep_cap]
+    return kept
+
+
+def build_weight_references(
+    kept: list[FrameMetrics],
+    reference: FrameMetrics,
+    thresholds: RejectionThresholds,
+    max_shift: float,
+    max_rotation_deg: float,
+) -> WeightReferences:
+    align_errors = [frame.align_error for frame in kept if frame.path != reference.path]
+    ecc_values = [frame.ecc for frame in kept if frame.path != reference.path and frame.ecc > 0.0]
+    motion_values = [
+        normalized_motion(frame.dx, frame.dy, frame.theta_deg, max_shift, max_rotation_deg)
+        for frame in kept
+        if frame.path != reference.path
     ]
-    if keep_non_ref_motion:
-        motion_ref = float(np.percentile(keep_non_ref_motion, 60)) + 1e-6
-    else:
-        motion_ref = 1.0
-    for fm in candidates:
-        fm.kept = fm in keep
-        fm.weight = normalize_weight(
-            fm.sharpness,
-            fm.align_error,
-            fm.ecc,
-            normalized_motion(fm.dx, fm.dy, fm.theta_deg, args.max_shift, args.max_rotation_deg),
-            sharp_ref=sharp_ref,
-            err_ref=err_ref,
-            ecc_ref=ecc_ref,
-            motion_ref=motion_ref,
+
+    sharpness_ref = float(np.percentile([frame.sharpness for frame in kept], 75))
+    align_error_ref = (
+        float(np.percentile(align_errors, 60)) + 1e-6 if align_errors else thresholds.align_error + 1e-6
+    )
+    ecc_ref = float(np.percentile(ecc_values, 65)) + 1e-6 if ecc_values else max(0.1, thresholds.ecc_floor) + 1e-6
+    motion_ref = float(np.percentile(motion_values, 60)) + 1e-6 if motion_values else 1.0
+
+    return WeightReferences(
+        sharpness=sharpness_ref,
+        align_error=align_error_ref,
+        ecc=ecc_ref,
+        motion=motion_ref,
+    )
+
+
+def assign_frame_weights(
+    candidates: list[FrameMetrics],
+    kept: list[FrameMetrics],
+    refs: WeightReferences,
+    max_shift: float,
+    max_rotation_deg: float,
+) -> None:
+    kept_paths = {frame.path for frame in kept}
+    for frame in candidates:
+        frame.kept = frame.path in kept_paths
+        motion = normalized_motion(frame.dx, frame.dy, frame.theta_deg, max_shift, max_rotation_deg)
+        frame.weight = normalize_weight(
+            frame.sharpness,
+            frame.align_error,
+            frame.ecc,
+            motion,
+            refs,
         )
 
-    ranked_keep = sorted([f for f in candidates if f.kept], key=quality_rank_key)
-    for rank, fm in enumerate(ranked_keep):
-        fm.weight *= quality_rank_multiplier(rank, len(ranked_keep))
+    ranked_kept = sorted((frame for frame in candidates if frame.kept), key=quality_rank_key)
+    for rank, frame in enumerate(ranked_kept):
+        frame.weight *= quality_rank_multiplier(rank, len(ranked_kept))
 
-    metrics_by_path = {f.path: f for f in candidates}
+
+def maybe_track_pois(
+    paths: list[Path],
+    first_frame: np.ndarray,
+    poi_tokens: list[str],
+    poi_tracks_dir: Path | None,
+    verbose: bool,
+) -> tuple[np.ndarray, Path | None, dict[Path, POITrack] | None]:
+    if not poi_tokens:
+        return empty_points(), None, None
+
+    height, width = first_frame.shape[:2]
+    points = parse_poi_list(poi_tokens, width=width, height=height)
+    if points.size == 0 or poi_tracks_dir is None:
+        return points, None, None
+
+    tracks = track_and_annotate_poi(paths, points, poi_tracks_dir, verbose=verbose)
+    return points, poi_tracks_dir, tracks
+
+
+def log_run_start(verbose: bool, path_count: int, intensity_dir: Path, poi_tracks_dir: Path | None) -> None:
+    if not verbose:
+        return
+    print(f"found {path_count} frames")
+    print(f"writing per-frame intensity PNGs to: {intensity_dir}")
+    if poi_tracks_dir is not None:
+        print(f"writing POI-tracking frames to: {poi_tracks_dir}")
+
+
+def log_reference_choice(verbose: bool, reference: FrameMetrics, candidate_count: int) -> None:
+    if not verbose:
+        return
+    print(f"reference frame: {reference.path.name}, sharpness={reference.sharpness:.6f}")
+    print(f"candidate frames: {candidate_count}")
+
+
+def log_rejection_summary(
+    verbose: bool,
+    kept_count: int,
+    candidate_count: int,
+    thresholds: RejectionThresholds,
+    written_intensity: int,
+) -> None:
+    if not verbose:
+        return
+    print(f"kept {kept_count}/{candidate_count} frames")
+    print(f"rejection threshold (align_error): {thresholds.align_error:.8f}")
+    print(f"rejection floor (ecc): {thresholds.ecc_floor:.6f}")
+    print(f"rejection threshold (shift): {thresholds.shift:.4f}")
+    print(f"rejection threshold (|theta|): {thresholds.rotation_deg:.4f}")
+    print(f"wrote aligned intensity frames: {written_intensity}")
+
+
+def log_outputs(
+    verbose: bool,
+    candidates: list[FrameMetrics],
+    intensity_dir: Path,
+    poi_tracks_dir: Path | None,
+    debug_csv: Path,
+) -> None:
+    if not verbose:
+        return
+
+    print(f"wrote debug csv: {debug_csv}")
+    weights = [frame.weight for frame in candidates if frame.kept]
+    print(f"weight range among kept: min={min(weights):.4f}, max={max(weights):.4f}")
+    print(f"wrote intensity frames: {intensity_dir}")
+    if poi_tracks_dir is not None:
+        print(f"wrote POI-tracking frames: {poi_tracks_dir}")
+
+
+def main() -> None:
+    args = parse_args()
+    source_paths = collect_input_paths(args.input_dir, args.pattern)
+    first_frame = read_color(source_paths[0])
+
+    if args.select_poi:
+        handle_poi_selection_mode(first_frame, target_count=args.poi_count)
+        return
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    output_paths = build_output_paths(
+        output_dir=args.output_dir,
+        output_name=args.output,
+        debug_csv_name=args.debug_csv,
+        timestamp=timestamp,
+        has_poi=bool(args.poi),
+    )
+
+    _, poi_tracks_dir, poi_tracks = maybe_track_pois(
+        source_paths,
+        first_frame,
+        poi_tokens=args.poi,
+        poi_tracks_dir=output_paths.poi_tracks_dir,
+        verbose=args.verbose,
+    )
+    log_run_start(args.verbose, len(source_paths), output_paths.intensity_dir, poi_tracks_dir)
+
+    all_metrics, gray_cache = load_frame_cache(source_paths)
+    candidates = candidate_frames(all_metrics, args.max_candidates)
+    reference = choose_reference_frame(candidates, gray_cache=gray_cache, max_shift=args.max_shift)
+    log_reference_choice(args.verbose, reference, len(candidates))
+
+    assign_alignment_metrics(
+        candidates,
+        reference,
+        gray_cache,
+        max_shift=args.max_shift,
+        max_rotation_deg=args.max_rotation_deg,
+        verbose=args.verbose,
+    )
+    thresholds = build_rejection_thresholds(
+        candidates,
+        reference,
+        reject_mad=args.reject_mad,
+        max_shift=args.max_shift,
+        max_rotation_deg=args.max_rotation_deg,
+    )
+    kept = select_kept_frames(candidates, reference, thresholds, min_keep=args.min_keep)
+    weight_refs = build_weight_references(
+        kept,
+        reference,
+        thresholds,
+        max_shift=args.max_shift,
+        max_rotation_deg=args.max_rotation_deg,
+    )
+    assign_frame_weights(
+        candidates,
+        kept,
+        refs=weight_refs,
+        max_shift=args.max_shift,
+        max_rotation_deg=args.max_rotation_deg,
+    )
+
+    metrics_by_path = {frame.path: frame for frame in candidates}
     written_intensity = write_aligned_intensity_frames(
-        source_paths=paths,
+        source_paths=source_paths,
         gray_cache=gray_cache,
         metrics_by_path=metrics_by_path,
-        output_dir=intensity_dir,
+        output_dir=output_paths.intensity_dir,
         kept_only=False,
         verbose=args.verbose,
     )
+    log_rejection_summary(args.verbose, len(kept), len(candidates), thresholds, written_intensity)
 
-    if args.verbose:
-        print(f"kept {len(keep)}/{len(candidates)} frames")
-        print(f"rejection threshold (align_error): {threshold:.8f}")
-        print(f"rejection floor (ecc): {ecc_floor:.6f}")
-        print(f"rejection threshold (shift): {shift_threshold:.4f}")
-        print(f"rejection threshold (|theta|): {theta_threshold:.4f}")
-        print(f"wrote aligned intensity frames: {written_intensity}")
-
-    stack_frames(candidates, output=args.output, clip_sigma=args.clip_sigma, crop=not args.no_crop, verbose=args.verbose)
-
-    if args.debug_csv:
-        write_debug_csv(candidates, args.debug_csv, poi_tracks=poi_tracks)
-        if args.verbose:
-            print(f"wrote debug csv: {args.debug_csv}")
-
-    if args.verbose:
-        weights = [f.weight for f in candidates if f.kept]
-        print(f"weight range among kept: min={min(weights):.4f}, max={max(weights):.4f}")
-        print(f"wrote intensity frames: {intensity_dir}")
-        if poi_output_dir is not None:
-            print(f"wrote POI-tracking frames: {poi_output_dir}")
-    print(f"wrote: {args.output}")
+    stack_frames(
+        candidates,
+        output=output_paths.stacked_image,
+        clip_sigma=args.clip_sigma,
+        crop=not args.no_crop,
+        verbose=args.verbose,
+    )
+    write_debug_csv(candidates, output_paths.debug_csv, poi_tracks=poi_tracks)
+    log_outputs(args.verbose, candidates, output_paths.intensity_dir, poi_tracks_dir, output_paths.debug_csv)
+    print(f"wrote: {output_paths.stacked_image}")
 
 
 if __name__ == "__main__":
