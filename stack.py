@@ -76,6 +76,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-shift", type=float, default=40.0)
     parser.add_argument("--max-rotation-deg", type=float, default=3.0)
     parser.add_argument("--clip-sigma", type=float, default=2.5)
+    parser.add_argument(
+        "--upscale",
+        type=float,
+        default=1.0,
+        help="Upscale factor for final stacked image. 1.0 keeps native resolution.",
+    )
     parser.add_argument("--no-crop", action="store_true")
     parser.add_argument("--debug-csv", type=Path, default=None)
     parser.add_argument(
@@ -488,10 +494,21 @@ def warp_euclidean(
     flags: int,
     border_mode: int,
     border_value: float = 0.0,
+    out_width: int | None = None,
+    out_height: int | None = None,
 ) -> np.ndarray:
     height, width = img.shape[:2]
+    target_width = width if out_width is None else out_width
+    target_height = height if out_height is None else out_height
     matrix = euclidean_matrix(theta_deg, dx, dy)
-    return cv2.warpAffine(img, matrix, (width, height), flags=flags, borderMode=border_mode, borderValue=border_value)
+    return cv2.warpAffine(
+        img,
+        matrix,
+        (target_width, target_height),
+        flags=flags,
+        borderMode=border_mode,
+        borderValue=border_value,
+    )
 
 
 def euclidean_matrix(theta_deg: float, dx: float, dy: float) -> np.ndarray:
@@ -596,8 +613,14 @@ def normalized_motion(dx: float, dy: float, theta_deg: float, max_shift: float, 
     return float(shift_term + rotation_term)
 
 
-def compute_valid_mask(height: int, width: int, dx: float, dy: float, theta_deg: float) -> np.ndarray:
-    ones = np.ones((height, width), dtype=np.float32)
+def compute_valid_mask(
+    output_height: int,
+    output_width: int,
+    dx: float,
+    dy: float,
+    theta_deg: float,
+) -> np.ndarray:
+    ones = np.ones((output_height, output_width), dtype=np.float32)
     valid = warp_euclidean(
         ones,
         theta_deg,
@@ -606,6 +629,8 @@ def compute_valid_mask(height: int, width: int, dx: float, dy: float, theta_deg:
         flags=cv2.INTER_NEAREST,
         border_mode=cv2.BORDER_CONSTANT,
         border_value=0.0,
+        out_width=output_width,
+        out_height=output_height,
     )
     return valid[..., None]
 
@@ -667,29 +692,57 @@ def quality_rank_multiplier(rank: int, total: int) -> float:
     return float(1.25 - 0.65 * t)
 
 
-def read_warped_color_frame(frame: FrameMetrics, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
+def read_warped_color_frame(
+    frame: FrameMetrics,
+    output_height: int,
+    output_width: int,
+    upscale: float,
+) -> tuple[np.ndarray, np.ndarray]:
     source = read_color(frame.path).astype(np.float32) / 255.0
+    if upscale > 1.0:
+        source = cv2.resize(source, (output_width, output_height), interpolation=cv2.INTER_CUBIC)
+    scaled_dx = frame.dx * upscale
+    scaled_dy = frame.dy * upscale
     warped = warp_euclidean(
         source,
         frame.theta_deg,
-        frame.dx,
-        frame.dy,
+        scaled_dx,
+        scaled_dy,
         flags=cv2.INTER_LINEAR,
         border_mode=cv2.BORDER_CONSTANT,
         border_value=0.0,
+        out_width=output_width,
+        out_height=output_height,
     ).astype(np.float64)
-    weighted_mask = compute_valid_mask(height, width, frame.dx, frame.dy, frame.theta_deg).astype(np.float64)
+    weighted_mask = compute_valid_mask(
+        output_height,
+        output_width,
+        scaled_dx,
+        scaled_dy,
+        frame.theta_deg,
+    ).astype(np.float64)
     weighted_mask *= float(frame.weight)
     return warped, weighted_mask
 
 
-def compute_stack_statistics(frames: list[FrameMetrics], height: int, width: int, verbose: bool) -> tuple[np.ndarray, np.ndarray]:
-    weighted_sum = np.zeros((height, width, 3), dtype=np.float64)
-    weighted_square_sum = np.zeros((height, width, 3), dtype=np.float64)
-    weight_sum = np.zeros((height, width, 3), dtype=np.float64)
+def compute_stack_statistics(
+    frames: list[FrameMetrics],
+    output_height: int,
+    output_width: int,
+    upscale: float,
+    verbose: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    weighted_sum = np.zeros((output_height, output_width, 3), dtype=np.float64)
+    weighted_square_sum = np.zeros((output_height, output_width, 3), dtype=np.float64)
+    weight_sum = np.zeros((output_height, output_width, 3), dtype=np.float64)
 
     for index, frame in enumerate(frames, start=1):
-        warped, weights = read_warped_color_frame(frame, height, width)
+        warped, weights = read_warped_color_frame(
+            frame,
+            output_height=output_height,
+            output_width=output_width,
+            upscale=upscale,
+        )
         weighted_sum += warped * weights
         weighted_square_sum += (warped * warped) * weights
         weight_sum += weights
@@ -703,18 +756,24 @@ def compute_stack_statistics(frames: list[FrameMetrics], height: int, width: int
 
 def compute_sigma_clipped_stack(
     frames: list[FrameMetrics],
-    height: int,
-    width: int,
+    output_height: int,
+    output_width: int,
+    upscale: float,
     mean: np.ndarray,
     std: np.ndarray,
     clip_sigma: float,
     verbose: bool,
 ) -> np.ndarray:
-    clipped_sum = np.zeros((height, width, 3), dtype=np.float64)
-    clipped_weight_sum = np.zeros((height, width, 3), dtype=np.float64)
+    clipped_sum = np.zeros((output_height, output_width, 3), dtype=np.float64)
+    clipped_weight_sum = np.zeros((output_height, output_width, 3), dtype=np.float64)
 
     for index, frame in enumerate(frames, start=1):
-        warped, weights = read_warped_color_frame(frame, height, width)
+        warped, weights = read_warped_color_frame(
+            frame,
+            output_height=output_height,
+            output_width=output_width,
+            upscale=upscale,
+        )
         keep_mask = np.abs(warped - mean) <= (clip_sigma * std)
         clipped_weights = np.where(keep_mask, weights, 0.0)
         clipped_sum += warped * clipped_weights
@@ -722,13 +781,16 @@ def compute_sigma_clipped_stack(
         if verbose and index % 20 == 0:
             print(f"[pass2] processed {index}/{len(frames)} frames")
 
-    return np.where(clipped_weight_sum > 1e-12, clipped_sum / clipped_weight_sum, mean)
+    result = mean.copy()
+    valid = clipped_weight_sum > 1e-12
+    np.divide(clipped_sum, clipped_weight_sum, out=result, where=valid)
+    return result
 
 
-def crop_stacked_image(image: np.ndarray, frames: list[FrameMetrics], verbose: bool) -> np.ndarray:
+def crop_stacked_image(image: np.ndarray, frames: list[FrameMetrics], upscale: float, verbose: bool) -> np.ndarray:
     height, width = image.shape[:2]
-    max_dx = max(abs(frame.dx) for frame in frames)
-    max_dy = max(abs(frame.dy) for frame in frames)
+    max_dx = max(abs(frame.dx) for frame in frames) * upscale
+    max_dy = max(abs(frame.dy) for frame in frames) * upscale
     margin_x = int(math.ceil(max_dx)) + 2
     margin_y = int(math.ceil(max_dy)) + 2
 
@@ -740,19 +802,52 @@ def crop_stacked_image(image: np.ndarray, frames: list[FrameMetrics], verbose: b
     return image[margin_y : height - margin_y, margin_x : width - margin_x]
 
 
-def stack_frames(items: list[FrameMetrics], output: Path, clip_sigma: float, crop: bool, verbose: bool) -> None:
+def stack_frames(
+    items: list[FrameMetrics],
+    output: Path,
+    clip_sigma: float,
+    crop: bool,
+    upscale: float,
+    verbose: bool,
+) -> None:
     frames = kept_frames(items)
     if len(frames) < 2:
         raise RuntimeError("Need at least 2 kept frames to stack.")
+    if upscale < 1.0:
+        raise RuntimeError("--upscale must be >= 1.0")
 
     base_image = read_color(frames[0].path)
-    height, width = base_image.shape[:2]
-    mean, std = compute_stack_statistics(frames, height, width, verbose)
-    stacked = compute_sigma_clipped_stack(frames, height, width, mean, std, clip_sigma, verbose)
+    input_height, input_width = base_image.shape[:2]
+    output_height = max(1, int(round(input_height * upscale)))
+    output_width = max(1, int(round(input_width * upscale)))
+
+    if verbose and upscale > 1.0:
+        print(
+            "stacking at upscale "
+            f"{upscale:.3f}x: {input_width}x{input_height} -> {output_width}x{output_height}"
+        )
+
+    mean, std = compute_stack_statistics(
+        frames,
+        output_height=output_height,
+        output_width=output_width,
+        upscale=upscale,
+        verbose=verbose,
+    )
+    stacked = compute_sigma_clipped_stack(
+        frames,
+        output_height=output_height,
+        output_width=output_width,
+        upscale=upscale,
+        mean=mean,
+        std=std,
+        clip_sigma=clip_sigma,
+        verbose=verbose,
+    )
     stacked = np.clip(stacked, 0.0, 1.0)
 
     if crop:
-        stacked = crop_stacked_image(stacked, frames, verbose)
+        stacked = crop_stacked_image(stacked, frames, upscale=upscale, verbose=verbose)
 
     write_color_png(stacked, output)
 
@@ -1120,6 +1215,7 @@ def main() -> None:
         output=output_paths.stacked_image,
         clip_sigma=args.clip_sigma,
         crop=not args.no_crop,
+        upscale=args.upscale,
         verbose=args.verbose,
     )
     write_debug_csv(candidates, output_paths.debug_csv, poi_tracks=poi_tracks)

@@ -62,6 +62,18 @@ uv run stack.py \
   --verbose
 ```
 
+Optional: produce an upscaled stacked image by first resampling each frame to a larger grid, then stacking:
+
+```bash
+uv run stack.py \
+  --input-dir frames_data \
+  --output-dir output_files \
+  --output moon_stack_uv.png \
+  --upscale 1.5
+```
+
+`--upscale 1.0` keeps native resolution (default). Values above `1.0` increase output size and can recover subpixel detail from multi-frame alignment, but runtime and memory rise roughly with `upscale^2`.
+
 Each run writes timestamped outputs under `output_files/`:
 
 - stacked image: `moon_stack_uv_YYYYMMDD_HHMM.png` (name depends on `--output`)
