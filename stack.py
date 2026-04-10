@@ -59,6 +59,7 @@ class WeightReferences:
     motion: float
 
 
+# Define the CLI contract for stacking, POI selection, and debug outputs.
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -114,6 +115,7 @@ def empty_points() -> np.ndarray:
     return EMPTY_POINTS.copy()
 
 
+# Build the timestamped output paths for one stack run.
 def build_output_paths(
     output_dir: Path,
     output_name: Path,
@@ -134,6 +136,7 @@ def build_output_paths(
     )
 
 
+# Find and validate the input frame list before any processing starts.
 def collect_input_paths(input_dir: Path, pattern: str) -> list[Path]:
     if not input_dir.exists():
         raise RuntimeError(f"Input dir not found: {input_dir}")
@@ -229,6 +232,7 @@ def stabilize_intensity_sequence(frames: list[np.ndarray], quality_scores: list[
     return stabilized_frames
 
 
+# Export a stabilized aligned intensity sequence for inspection and scoring.
 def write_aligned_intensity_frames(
     source_paths: list[Path],
     gray_cache: dict[Path, np.ndarray],
@@ -280,6 +284,7 @@ def to_gray_float(img_bgr_u8: np.ndarray) -> np.ndarray:
     return gray.astype(np.float32) / 255.0
 
 
+# Parse `--poi` values and reject coordinates that are outside the first frame.
 def parse_poi_list(poi_tokens: list[str], width: int, height: int) -> np.ndarray:
     points: list[list[float]] = []
     for token in poi_tokens:
@@ -299,6 +304,7 @@ def parse_poi_list(poi_tokens: list[str], width: int, height: int) -> np.ndarray
     return np.array(points, dtype=np.float32).reshape(-1, 1, 2)
 
 
+# Let the user click POIs on the first frame and return them as float coordinates.
 def select_poi_interactive(first_frame: np.ndarray, target_count: int | None = None) -> np.ndarray:
     window = "Select POIs (left-click add, backspace undo, enter finish, q/esc cancel)"
     points: list[list[float]] = []
@@ -358,6 +364,7 @@ def format_poi_flags(points: np.ndarray) -> str:
     )
 
 
+# Run POI selection mode and print the chosen coordinates in CLI-ready form.
 def handle_poi_selection_mode(first_frame: np.ndarray, target_count: int | None) -> None:
     gui_points = select_poi_interactive(first_frame, target_count=target_count)
     if gui_points.size == 0:
@@ -423,6 +430,7 @@ def track_poi_step(prev_gray: np.ndarray, cur_gray: np.ndarray, points: np.ndarr
     return updated_points, alive & tracked_ok
 
 
+# Track POIs across the source sequence and write annotated preview frames.
 def track_and_annotate_poi(
     paths: list[Path],
     initial_points: np.ndarray,
@@ -518,6 +526,7 @@ def euclidean_matrix(theta_deg: float, dx: float, dy: float) -> np.ndarray:
     return np.array([[cosine, -sine, dx], [sine, cosine, dy]], dtype=np.float32)
 
 
+# Estimate translation and small rotation from the current frame into the reference frame.
 def estimate_transform(
     ref_gray: np.ndarray,
     cur_gray: np.ndarray,
@@ -643,6 +652,7 @@ def phase_translation_response(ref_gray: np.ndarray, cur_gray: np.ndarray) -> tu
     return float(dx), float(dy), float(response)
 
 
+# Pick a sharp frame that also looks stable relative to the rest of the candidate set.
 def choose_reference_frame(
     candidates: list[FrameMetrics],
     gray_cache: dict[Path, np.ndarray],
@@ -692,6 +702,7 @@ def quality_rank_multiplier(rank: int, total: int) -> float:
     return float(1.25 - 0.65 * t)
 
 
+# Read one source frame, optionally upscale it, then warp it into stack space with a validity mask.
 def read_warped_color_frame(
     frame: FrameMetrics,
     output_height: int,
@@ -725,6 +736,7 @@ def read_warped_color_frame(
     return warped, weighted_mask
 
 
+# First pass of weighted stacking: accumulate mean and variance estimates per pixel.
 def compute_stack_statistics(
     frames: list[FrameMetrics],
     output_height: int,
@@ -754,6 +766,7 @@ def compute_stack_statistics(
     return mean, np.sqrt(variance)
 
 
+# Second pass of weighted stacking: reject outlier pixels and compute the final color image.
 def compute_sigma_clipped_stack(
     frames: list[FrameMetrics],
     output_height: int,
@@ -787,6 +800,7 @@ def compute_sigma_clipped_stack(
     return result
 
 
+# Trim edge regions that are only partially covered after alignment.
 def crop_stacked_image(image: np.ndarray, frames: list[FrameMetrics], upscale: float, verbose: bool) -> np.ndarray:
     height, width = image.shape[:2]
     max_dx = max(abs(frame.dx) for frame in frames) * upscale
@@ -802,6 +816,7 @@ def crop_stacked_image(image: np.ndarray, frames: list[FrameMetrics], upscale: f
     return image[margin_y : height - margin_y, margin_x : width - margin_x]
 
 
+# Run the full stack on the kept frames and write the final PNG.
 def stack_frames(
     items: list[FrameMetrics],
     output: Path,
@@ -852,6 +867,7 @@ def stack_frames(
     write_color_png(stacked, output)
 
 
+# Write one CSV row per candidate frame so runs can be inspected after the fact.
 def write_debug_csv(items: list[FrameMetrics], path: Path, poi_tracks: dict[Path, POITrack] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     poi_count = 0
@@ -896,6 +912,7 @@ def write_debug_csv(items: list[FrameMetrics], path: Path, poi_tracks: dict[Path
             )
 
 
+# Load grayscale frames once, score their sharpness, and sort them best-first.
 def load_frame_cache(paths: list[Path]) -> tuple[list[FrameMetrics], dict[Path, np.ndarray]]:
     metrics: list[FrameMetrics] = []
     gray_cache: dict[Path, np.ndarray] = {}
@@ -908,6 +925,7 @@ def load_frame_cache(paths: list[Path]) -> tuple[list[FrameMetrics], dict[Path, 
     return metrics, gray_cache
 
 
+# Keep only the sharpest N frames for the more expensive alignment pass.
 def candidate_frames(all_metrics: list[FrameMetrics], max_candidates: int) -> list[FrameMetrics]:
     candidates = all_metrics[: min(max_candidates, len(all_metrics))]
     if len(candidates) < 2:
@@ -915,6 +933,7 @@ def candidate_frames(all_metrics: list[FrameMetrics], max_candidates: int) -> li
     return candidates
 
 
+# Estimate alignment metrics for every candidate relative to the chosen reference.
 def assign_alignment_metrics(
     candidates: list[FrameMetrics],
     reference: FrameMetrics,
@@ -948,6 +967,7 @@ def assign_alignment_metrics(
             print(f"aligned {index}/{len(candidates)} frames")
 
 
+# Derive robust rejection cutoffs from the candidate population.
 def build_rejection_thresholds(
     candidates: list[FrameMetrics],
     reference: FrameMetrics,
@@ -994,6 +1014,7 @@ def frame_passes_thresholds(frame: FrameMetrics, reference: FrameMetrics, thresh
     )
 
 
+# Decide which aligned frames survive rejection and must be kept for stacking.
 def select_kept_frames(
     candidates: list[FrameMetrics],
     reference: FrameMetrics,
@@ -1012,6 +1033,7 @@ def select_kept_frames(
     return kept
 
 
+# Build reference scales used to convert raw metrics into stack weights.
 def build_weight_references(
     kept: list[FrameMetrics],
     reference: FrameMetrics,
@@ -1042,6 +1064,7 @@ def build_weight_references(
     )
 
 
+# Mark kept frames and assign final per-frame weights for stacking.
 def assign_frame_weights(
     candidates: list[FrameMetrics],
     kept: list[FrameMetrics],
@@ -1066,6 +1089,7 @@ def assign_frame_weights(
         frame.weight *= quality_rank_multiplier(rank, len(ranked_kept))
 
 
+# Parse and track POIs only when the caller actually requested them.
 def maybe_track_pois(
     paths: list[Path],
     first_frame: np.ndarray,
@@ -1136,6 +1160,7 @@ def log_outputs(
         print(f"wrote POI-tracking frames: {poi_tracks_dir}")
 
 
+# Orchestrate the end-to-end stacking workflow for one invocation.
 def main() -> None:
     args = parse_args()
     source_paths = collect_input_paths(args.input_dir, args.pattern)
